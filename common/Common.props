@@ -1,0 +1,16 @@
+<Project>
+  <!-- Compiles the shared code into the plugin that imports this file. See README.md. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" LinkBase="Shared" />
+  </ItemGroup>
+  <!-- The shared code relies on these, also in plugins that don't turn on ImplicitUsings. -->
+  <ItemGroup Condition="'$(ImplicitUsings)' != 'enable'">
+    <Using Include="System" />
+    <Using Include="System.Collections.Generic" />
+    <Using Include="System.IO" />
+    <Using Include="System.Linq" />
+    <Using Include="System.Net.Http" />
+    <Using Include="System.Threading" />
+    <Using Include="System.Threading.Tasks" />
+  </ItemGroup>
+</Project>
