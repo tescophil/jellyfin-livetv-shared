@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Jellyfin.Plugin.Shared.Subtitles;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller.MediaEncoding;
 using Microsoft.Extensions.Logging;
@@ -50,8 +51,9 @@ public class HealthChecker
     /// <param name="decode">Whether ffmpeg also has to decode a few seconds of video.</param>
     /// <param name="ct">Stops the check.</param>
     /// <param name="trace">Gets what was fetched and found, for troubleshooting.</param>
+    /// <param name="subtitles">Gets any subtitles found on the way.</param>
     public async Task<(bool Ok, string? Error)> CheckAsync(
-        string url, bool finishedFails, bool decode, CancellationToken ct, StringBuilder? trace = null)
+        string url, bool finishedFails, bool decode, CancellationToken ct, StringBuilder? trace = null, SubtitleScan? subtitles = null)
     {
         try
         {
@@ -64,6 +66,7 @@ public class HealthChecker
                 return (false, "master playlist is not HLS");
             }
 
+            subtitles?.AddHlsMaster(masterText);
             var mediaText = masterText;
             var mediaUri = masterUri;
             if (masterText.Contains("#EXT-X-STREAM-INF", StringComparison.Ordinal))
@@ -129,7 +132,7 @@ public class HealthChecker
             }
 
             var segmentUri = new Uri(mediaUri, segments[^1]);
-            var (segmentError, segmentInfo) = await ProbeSegmentAsync(http, segmentUri, encrypted, key, iv, ct).ConfigureAwait(false);
+            var (segmentError, segmentInfo) = await ProbeSegmentAsync(http, segmentUri, encrypted, key, iv, subtitles, ct).ConfigureAwait(false);
             trace?.AppendLine("SEGMENT " + _source.Sanitize(segmentUri.ToString())).AppendLine(segmentInfo);
             if (segmentError != null)
             {
@@ -251,7 +254,7 @@ public class HealthChecker
     }
 
     private async Task<(string? Error, string Info)> ProbeSegmentAsync(
-        HttpClient http, Uri segment, bool encrypted, byte[]? key, byte[]? iv, CancellationToken ct)
+        HttpClient http, Uri segment, bool encrypted, byte[]? key, byte[]? iv, SubtitleScan? subtitles, CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(20));
@@ -302,6 +305,7 @@ public class HealthChecker
             info += $"; decrypted first bytes {Convert.ToHexString(data, 0, 16)}";
         }
 
+        subtitles?.AddVideo(data.AsSpan(0, length));
         var ts = AnalyzeTs(data, length);
         if (ts.Found)
         {

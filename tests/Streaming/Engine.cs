@@ -40,9 +40,9 @@ internal static class Engine
         Source,
         NullLogger<StreamRemuxer>.Instance));
 
-    public static Task<(bool Ok, string? Error)> CheckAsync(FakeWeb web, string url, bool finishedFails, bool decode, StringBuilder? trace) =>
+    public static Task<(bool Ok, string? Error)> CheckAsync(FakeWeb web, string url, bool finishedFails, bool decode, StringBuilder? trace, Jellyfin.Plugin.Shared.Subtitles.SubtitleScan? subtitles = null) =>
         new HealthChecker(web, Fake<IMediaEncoder>(m => m.Name == "get_EncoderPath" ? FfmpegFactAttribute.Path : null), Source, NullLogger<HealthChecker>.Instance)
-            .CheckAsync(url, finishedFails, decode, CancellationToken.None, trace);
+            .CheckAsync(url, finishedFails, decode, CancellationToken.None, trace, subtitles);
 
     private static T Fake<T>(Func<MethodInfo, object?> answer)
         where T : class

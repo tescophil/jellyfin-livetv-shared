@@ -87,6 +87,16 @@ public class HealthCheckerTests
         Assert.Equal((false, "HTTP 401 fetching encryption key"), await CheckAsync());
     }
 
+    [Fact]
+    public async Task NotesTheSubtitlesOnTheWay()
+    {
+        _web.On(Master, "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,LANGUAGE=\"en\",URI=\"s\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n");
+        var scan = new Jellyfin.Plugin.Shared.Subtitles.SubtitleScan();
+        Assert.Equal((true, null), await Engine.CheckAsync(_web, Master, true, false, null, scan));
+        Assert.Equal("WebVTT", Assert.Single(scan.Tracks).Format);
+        Assert.Equal(3, _web.Requests.Count); // nothing extra is fetched for it
+    }
+
     [FfmpegFact]
     public async Task TheDecodeCheckNeedsRealFrames()
     {
