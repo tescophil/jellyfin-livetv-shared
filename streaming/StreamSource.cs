@@ -27,6 +27,9 @@ public sealed class StreamSource
     /// <summary>Adds anything else the service wants on a request, such as a header for the channel's region.</summary>
     public Action<HttpRequestMessage>? PrepareRequest { get; init; }
 
+    /// <summary>Told when the service refuses a playlist because there were too many requests (HTTP 429).</summary>
+    public Action? TooManyRequests { get; init; }
+
     /// <summary>A GET request the way the service wants it.</summary>
     internal HttpRequestMessage Request(Uri url)
     {

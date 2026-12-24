@@ -141,7 +141,9 @@ public class HealthChecker
 
             if (decode)
             {
-                var ffmpegError = await FfmpegCheckAsync(url, ct).ConfigureAwait(false);
+                // The one quality level checked above: given the master playlist, ffmpeg would open every level's
+                // playlist, some ten requests for each channel.
+                var ffmpegError = await FfmpegCheckAsync(mediaUri.ToString(), ct).ConfigureAwait(false);
                 if (ffmpegError != null)
                 {
                     return (false, ffmpegError);
@@ -173,6 +175,11 @@ public class HealthChecker
         using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
         {
+            if (resp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            {
+                _source.TooManyRequests?.Invoke();
+            }
+
             throw new StepException($"HTTP {(int)resp.StatusCode} fetching {step}");
         }
 

@@ -33,6 +33,7 @@ doesn't import it: its streams need no repairs.
 | `DashAdSound.cs` | Takes an ad's sound from the DASH version of the channel |
 | `StreamRemuxer.cs`, `VideoPlan.cs` | Runs ffmpeg, restarts it when it stops, and copies or re-encodes the picture |
 | `HealthChecker.cs` | Checks whether a channel really plays: its playlists, its newest segment and, if wanted, a few decoded frames |
+| `RequestPacer.cs` | Spreads out bulk requests, slows the checks while someone watches, and stops for a minute after "too many requests" |
 | `KeepAliveOutput.cs` | Keeps Jellyfin's stream open while the service is slow |
 | `ActiveStreams.cs`, `StreamStats.cs`, `Activity.cs` | What the settings page shows: streams running, counts and the log |
 

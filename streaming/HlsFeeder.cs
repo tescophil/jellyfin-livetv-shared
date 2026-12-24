@@ -155,6 +155,11 @@ public sealed partial class HlsFeeder
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException && !ct.IsCancellationRequested)
             {
+                if (ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.TooManyRequests })
+                {
+                    _source.TooManyRequests?.Invoke();
+                }
+
                 Activity.Add(ActivityKind.Warning, "Playlist unreadable: " + _source.Sanitize(ex.Message), _label);
                 if (++playlistFailures == 1)
                 {
