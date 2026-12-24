@@ -1,0 +1,8 @@
+<Project>
+  <!-- Compiles the streaming engine into the plugin that imports this file, which also has to import
+       ../common/Common.props. See README.md. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" LinkBase="Shared" />
+    <Using Include="Jellyfin.Plugin.Shared.Streaming" />
+  </ItemGroup>
+</Project>

@@ -1,6 +1,6 @@
 # Jellyfin Live TV shared code
 
-Code used by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jellyfin-plugin-bbc-livetv),
+Code shared by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jellyfin-plugin-bbc-livetv),
 [Pluto TV](https://github.com/tescophil/jellyfin-plugin-plutotv) and
 [Plex TV](https://github.com/tescophil/jellyfin-plugin-plextv).
 
@@ -17,6 +17,24 @@ Code used by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jelly
 | `ProgrammeKinds.cs` | Sorts programmes into Movies, Sports, News and Kids |
 
 `Common.props` compiles them all. A plugin's project file imports it, so a new file here needs no change there.
+
+## What's in `streaming/`
+
+The streaming engine, for plugins whose service stitches programmes and ads together from separate pieces. The BBC plugin
+doesn't import it: its streams need no repairs.
+
+| File | What it does |
+|---|---|
+| `StreamSource.cs` | What a plugin tells the engine about its service: name, User-Agent, extra headers, what to hide in logs, settings |
+| `HlsFeeder.cs` | Follows a channel's playlist, downloads and decrypts it, and finds sound for ads that have none |
+| `TsRemapper.cs`, `TsPtsTracker.cs` | Joins the pieces into one stream with steady timestamps, filling missing sound with silence |
+| `DashAdSound.cs` | Takes an ad's sound from the DASH version of the channel |
+| `StreamRemuxer.cs`, `VideoPlan.cs` | Runs ffmpeg, restarts it when it stops, and copies or re-encodes the picture |
+| `KeepAliveOutput.cs` | Keeps Jellyfin's stream open while the service is slow |
+| `ActiveStreams.cs`, `StreamStats.cs`, `Activity.cs` | What the settings page shows: streams running, counts and the log |
+
+To use it, a plugin imports `streaming/Streaming.props` as well as `Common.props`, registers a `StreamSource` and
+`StreamRemuxer` as services, and sets `StreamStats.Location`.
 
 ## How the plugins use it
 
@@ -41,3 +59,5 @@ A plugin has to be cloned with `git clone --recurse-submodules`, or have `git su
 dotnet test tests
 dotnet test tests -p:JellyfinTarget=10.11
 ```
+
+The test that runs a whole stream through ffmpeg is skipped when ffmpeg isn't installed.
