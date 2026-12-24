@@ -4,6 +4,7 @@
 // - tracks listed in an HLS master playlist or a DASH manifest;
 // - captions hidden inside the picture (CEA-608/708, in H.264 SEI messages), from the start of one segment. A segment is
 //   only a few seconds, and nobody may be talking in it, so what is found is remembered from one check to the next.
+// A playlist can list a track that never has anything in it, so the checks also open the WebVTT ones and look for words.
 // This only says that a service sends subtitles. Whether Jellyfin can show them is another matter.
 
 using System.Globalization;
@@ -35,17 +36,38 @@ public sealed class SubtitleTrack
     /// <summary>Gets or sets where it was found: HLS or DASH.</summary>
     public string Source { get; set; } = string.Empty;
 
-    /// <summary>Gets or sets a value indicating whether captions were really seen in the picture, not only listed.</summary>
+    /// <summary>Gets or sets a value indicating whether words were really seen in it, not only the track listed.</summary>
     public bool Seen { get; set; }
 
     /// <summary>Gets or sets when it was last found.</summary>
     public DateTime Last { get; set; }
+
+    /// <summary>Gets or sets when words were last seen in it.</summary>
+    public DateTime LastSeen { get; set; }
 }
 
 /// <summary>What one check of one channel finds.</summary>
 public sealed partial class SubtitleScan
 {
     private readonly List<SubtitleTrack> _tracks = new();
+
+    /// <summary>Gets a value indicating whether to open a listed WebVTT track and look for words in it.</summary>
+    public bool ReadText { get; init; }
+
+    /// <summary>Gets what to wait for before each request that takes, for services that limit them.</summary>
+    public Func<CancellationToken, Task>? BeforeRequest { get; init; }
+
+    /// <summary>Gets the first WebVTT track an HLS master playlist listed, English if there is one: its address and language.</summary>
+    public (string Uri, string Language)? TextTrack { get; private set; }
+
+    /// <summary>Gets a value indicating whether the WebVTT track was opened, whatever was in it.</summary>
+    public bool TextOpened { get; set; }
+
+    /// <summary>Gets or sets why the WebVTT track couldn't be opened.</summary>
+    public string? TextProblem { get; set; }
+
+    /// <summary>Gets the first words seen, shortened, for the log.</summary>
+    public string? Words { get; private set; }
 
     /// <summary>Gets a value indicating whether a playlist or manifest could be read, so finding nothing means something.</summary>
     public bool Looked { get; private set; }
@@ -73,7 +95,15 @@ public sealed partial class SubtitleScan
             var format = type switch { "SUBTITLES" => ttml ? SubtitleTrack.Ttml : SubtitleTrack.WebVtt, "CLOSED-CAPTIONS" => SubtitleTrack.InVideo, _ => null };
             if (format != null)
             {
-                Add(format, LanguageRx().Match(line).Groups[1].Value, "HLS", false);
+                var language = LanguageRx().Match(line).Groups[1].Value;
+                Add(format, language, "HLS", false);
+                var uri = AddressRx().Match(line).Groups[1].Value;
+                if (format == SubtitleTrack.WebVtt && uri.Length > 0
+                    && (TextTrack == null || (language.StartsWith("en", StringComparison.OrdinalIgnoreCase) && !TextTrack.Value.Language.StartsWith("en", StringComparison.OrdinalIgnoreCase))))
+                {
+                    TextTrack = (uri, language);
+                }
+
                 Example ??= UriRx().Replace(line["#EXT-X-MEDIA:".Length..], string.Empty).Trim(',');
             }
         }
@@ -107,6 +137,77 @@ public sealed partial class SubtitleScan
                 Add(format, (string?)set.Attribute("lang") ?? string.Empty, "DASH", false);
                 Example ??= facts;
             }
+        }
+    }
+
+    /// <summary>Looks for words in one piece of the WebVTT track.</summary>
+    /// <param name="vtt">The piece.</param>
+    /// <returns>Whether there are any. Services often send pieces without words when nobody is talking.</returns>
+    public bool AddText(string vtt)
+    {
+        var words = FirstWords(vtt);
+        if (words == null)
+        {
+            return false;
+        }
+
+        Add(SubtitleTrack.WebVtt, TextTrack?.Language ?? string.Empty, "HLS", true);
+        Words ??= words.Length > 60 ? words[..60] + "..." : words;
+        return true;
+    }
+
+    /// <summary>The words of the first cue that has any.</summary>
+    private static string? FirstWords(string vtt)
+    {
+        var inCue = false;
+        foreach (var line in vtt.Split('\n').Select(l => l.Trim()))
+        {
+            if (line.Contains("-->", StringComparison.Ordinal))
+            {
+                inCue = true;
+            }
+            else if (line.Length == 0)
+            {
+                inCue = false;
+            }
+            else if (inCue)
+            {
+                // Without markup such as <c.white>, and "&nbsp;", which some services send to clear the screen.
+                var words = System.Net.WebUtility.HtmlDecode(MarkupRx().Replace(line, string.Empty)).Trim();
+                if (words.Any(char.IsLetterOrDigit))
+                {
+                    return words;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>What the log says about the WebVTT tracks that were opened.</summary>
+    /// <param name="scans">The checked channels' names and scans.</param>
+    /// <returns>The lines, with the channel each is about if it is about one.</returns>
+    public static IEnumerable<(string? Channel, string Message)> TextReport(IEnumerable<(string Name, SubtitleScan Scan)> scans)
+    {
+        var tried = scans.Where(s => s.Scan.TextOpened || s.Scan.TextProblem != null).ToList();
+        if (tried.Count == 0)
+        {
+            yield break;
+        }
+
+        var failed = tried.Where(s => !s.Scan.TextOpened).ToList();
+        var words = tried.Where(s => s.Scan.Words != null).ToList();
+        yield return (null, string.Create(CultureInfo.InvariantCulture,
+            $"WebVTT tracks looked into: {tried.Count}; words in {words.Count}, none just then in {tried.Count - failed.Count - words.Count}, couldn't open {failed.Count}"));
+        foreach (var (name, scan) in words.Take(3))
+        {
+            yield return (name, "Subtitles say: " + scan.Words);
+        }
+
+        foreach (var problem in failed.GroupBy(s => s.Scan.TextProblem).OrderByDescending(g => g.Count()).Take(3))
+        {
+            yield return (problem.First().Name, string.Create(CultureInfo.InvariantCulture,
+                $"Couldn't open the WebVTT track: {problem.Key} ({problem.Count()} channel{(problem.Count() == 1 ? string.Empty : "s")})"));
         }
     }
 
@@ -221,6 +322,12 @@ public sealed partial class SubtitleScan
     [GeneratedRegex("LANGUAGE=\"([^\"]*)\"")]
     private static partial Regex LanguageRx();
 
+    [GeneratedRegex("URI=\"([^\"]*)\"")]
+    private static partial Regex AddressRx();
+
+    [GeneratedRegex("<[^>]*>")]
+    private static partial Regex MarkupRx();
+
     [GeneratedRegex(",?URI=\"[^\"]*\"")]
     private static partial Regex UriRx();
 }
@@ -230,6 +337,9 @@ public sealed class SubtitleStore
 {
     /// <summary>Subtitles that haven't been found for this long are forgotten.</summary>
     private static readonly TimeSpan KeepFor = TimeSpan.FromDays(30);
+
+    /// <summary>How long words seen in a track count before the checks look into it again.</summary>
+    private static readonly TimeSpan SureFor = TimeSpan.FromDays(7);
 
     private readonly object _lock = new();
     private readonly Func<string?> _path;
@@ -259,8 +369,19 @@ public sealed class SubtitleStore
                         tracks.Add(old);
                     }
 
-                    old.Seen |= found.Seen;
                     old.Last = now;
+                    if (found.Seen)
+                    {
+                        old.Seen = true;
+                        old.LastSeen = now;
+                    }
+                }
+
+                foreach (var old in tracks.Where(t => t.Seen))
+                {
+                    // Files from before this was kept don't say when.
+                    old.LastSeen = old.LastSeen == default ? now : old.LastSeen;
+                    old.Seen = now - old.LastSeen < KeepFor;
                 }
 
                 all[key] = tracks.Where(t => now - t.Last < KeepFor).ToList();
@@ -280,9 +401,22 @@ public sealed class SubtitleStore
         }
     }
 
+    /// <summary>Whether the next check of a channel should look for words in its WebVTT track.</summary>
+    /// <param name="key">The channel's key.</param>
+    /// <param name="now">The time (UTC).</param>
+    /// <returns>False when words were seen in the last few days: that saves the requests.</returns>
+    public bool NeedsText(string key, DateTime now)
+    {
+        lock (_lock)
+        {
+            return !Loaded().TryGetValue(key, out var tracks)
+                || !tracks.Any(t => t.Format == SubtitleTrack.WebVtt && t.Seen && now - t.LastSeen < SureFor);
+        }
+    }
+
     /// <summary>One line for the log about a set of channels.</summary>
     /// <param name="keys">The channels' keys.</param>
-    /// <returns>For example "Subtitles: 140 of 362 channels: 120 WebVTT, 25 Captions in the video (12 seen)".</returns>
+    /// <returns>For example "Subtitles: 140 of 362 channels checked: 120 WebVTT in HLS (90 seen), 25 Captions in the video in HLS (12 seen)".</returns>
     public string Summary(IEnumerable<string> keys)
     {
         var all = All();
@@ -291,7 +425,7 @@ public sealed class SubtitleStore
         var kinds = channels.SelectMany(c => c.DistinctBy(t => (t.Format, t.Source)).Select(t => (t.Format, t.Source, Seen: c.Any(x => x.Format == t.Format && x.Seen))))
             .GroupBy(t => (t.Format, t.Source)).OrderByDescending(g => g.Count())
             .Select(g => string.Create(CultureInfo.InvariantCulture, $"{g.Count()} {g.Key.Format} in {g.Key.Source}")
-                + (g.Key.Format == SubtitleTrack.InVideo ? string.Create(CultureInfo.InvariantCulture, $" ({g.Count(t => t.Seen)} seen)") : string.Empty));
+                + (g.Key.Source == "HLS" && g.Key.Format != SubtitleTrack.Ttml ? string.Create(CultureInfo.InvariantCulture, $" ({g.Count(t => t.Seen)} seen)") : string.Empty));
         return string.Create(CultureInfo.InvariantCulture, $"Subtitles: {with} of {channels.Count} channels checked") + (with == 0 ? string.Empty : ": " + string.Join(", ", kinds));
     }
 

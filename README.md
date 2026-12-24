@@ -14,7 +14,7 @@ Code shared by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jel
 | `CopyOnRetry.cs` | Has Jellyfin copy the video again, not re-encode it, when a browser retries a channel |
 | `CpuUse.cs` | CPU figures for the machine, Jellyfin and each stream |
 | `LogoCanvas.cs` | Puts channel logos on evenly sized cards |
-| `Subtitles.cs` | Finds and remembers which channels carry subtitles, and in what form |
+| `Subtitles.cs` | Finds and remembers which channels carry subtitles, in what form, and whether words were seen in them |
 | `RefreshStatus.cs` | What a settings page shows while channels refresh, taken from Jellyfin's own task so it matches the dashboard |
 | `ProgrammeKinds.cs` | Sorts programmes into Movies, Sports, News and Kids |
 

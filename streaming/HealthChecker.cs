@@ -139,6 +139,11 @@ public class HealthChecker
                 return (false, segmentError);
             }
 
+            if (subtitles is { ReadText: true, TextTrack: { } track, Words: null })
+            {
+                await ReadSubtitlesAsync(http, new Uri(masterUri, track.Uri), subtitles, trace, ct).ConfigureAwait(false);
+            }
+
             if (decode)
             {
                 // The one quality level checked above: given the master playlist, ffmpeg would open every level's
@@ -164,6 +169,119 @@ public class HealthChecker
         {
             return (false, "network error: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Opens a channel's WebVTT track and looks for words in its newest, oldest and middle pieces, until there are some.
+    /// What goes wrong here says nothing about whether the channel plays.
+    /// </summary>
+    private async Task ReadSubtitlesAsync(HttpClient http, Uri playlist, SubtitleScan subtitles, StringBuilder? trace, CancellationToken ct)
+    {
+        async Task WaitAsync()
+        {
+            if (subtitles.BeforeRequest != null)
+            {
+                await subtitles.BeforeRequest(ct).ConfigureAwait(false);
+            }
+        }
+
+        try
+        {
+            await WaitAsync().ConfigureAwait(false);
+            var (text, uri) = await GetTextAsync(http, playlist.ToString(), "subtitle playlist", ct).ConfigureAwait(false);
+            trace?.AppendLine("SUBTITLES " + _source.Sanitize(uri.ToString())).AppendLine(Head(text));
+            var pieces = new List<(Uri Uri, string? Key, long Sequence)>();
+            string? keyLine = null;
+            long sequence = 0;
+            foreach (var line in text.Split('\n').Select(l => l.Trim()))
+            {
+                if (line.StartsWith("#EXT-X-MEDIA-SEQUENCE:", StringComparison.Ordinal))
+                {
+                    long.TryParse(line["#EXT-X-MEDIA-SEQUENCE:".Length..], out sequence);
+                }
+                else if (line.StartsWith("#EXT-X-KEY", StringComparison.Ordinal))
+                {
+                    keyLine = line.Contains("METHOD=AES-128", StringComparison.Ordinal) ? line : null;
+                }
+                else if (line.Length > 0 && line[0] != '#')
+                {
+                    pieces.Add((new Uri(uri, line), keyLine, sequence++));
+                }
+            }
+
+            if (pieces.Count == 0)
+            {
+                subtitles.TextProblem = "no pieces in its playlist";
+                return;
+            }
+
+            string? problem = null;
+            foreach (var at in new[] { pieces.Count - 1, 0, pieces.Count / 2 }.Distinct())
+            {
+                await WaitAsync().ConfigureAwait(false);
+                var (error, vtt) = await FetchTextPieceAsync(http, pieces[at], ct).ConfigureAwait(false);
+                if (vtt == null)
+                {
+                    problem ??= error;
+                    continue;
+                }
+
+                subtitles.TextOpened = true;
+                if (subtitles.AddText(vtt))
+                {
+                    return;
+                }
+            }
+
+            subtitles.TextProblem = subtitles.TextOpened ? null : problem;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            subtitles.TextProblem = "timed out";
+        }
+        catch (StepException ex)
+        {
+            subtitles.TextProblem = ex.Message;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or UriFormatException or IOException or CryptographicException or FormatException)
+        {
+            subtitles.TextProblem = _source.Sanitize(ex.Message);
+        }
+    }
+
+    private async Task<(string? Error, string? Text)> FetchTextPieceAsync(HttpClient http, (Uri Uri, string? Key, long Sequence) piece, CancellationToken ct)
+    {
+        byte[]? key = null;
+        if (piece.Key != null && KeyUri.Match(piece.Key) is { Success: true } address)
+        {
+            (var error, key) = await FetchKeyAsync(http, new Uri(piece.Uri, address.Groups[1].Value), ct).ConfigureAwait(false);
+            if (key == null)
+            {
+                return (error, null);
+            }
+        }
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
+        using var req = _source.Request(piece.Uri);
+        using var resp = await http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            return ($"HTTP {(int)resp.StatusCode} fetching a piece of it", null);
+        }
+
+        var bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
+        if (key != null && bytes.Length > 0)
+        {
+            using var aes = Aes.Create();
+            aes.Key = key;
+            bytes = aes.DecryptCbc(bytes, ParseIv(piece.Key!, piece.Sequence));
+        }
+
+        var text = Encoding.UTF8.GetString(bytes);
+        return text.TrimStart('\uFEFF', ' ', '\r', '\n').StartsWith("WEBVTT", StringComparison.Ordinal) || bytes.Length == 0
+            ? (null, text)
+            : ("its pieces are not WebVTT text", null);
     }
 
     private async Task<(string Text, Uri FinalUri)> GetTextAsync(

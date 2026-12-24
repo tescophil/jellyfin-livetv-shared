@@ -92,7 +92,7 @@ public class SubtitlesTests
             store.Update(new Dictionary<string, SubtitleScan> { ["one"] = nothing }, _now.AddDays(5));
             Assert.Equal(["one", "two"], store.All().Keys.Order());
             Assert.Single(store.All()["ONE"]);
-            Assert.Equal("Subtitles: 1 of 2 channels checked: 1 WebVTT in HLS", store.Summary(["one", "two", "three"]));
+            Assert.Equal("Subtitles: 1 of 2 channels checked: 1 WebVTT in HLS (0 seen)", store.Summary(["one", "two", "three"]));
 
             store.Update(new Dictionary<string, SubtitleScan> { ["one"] = nothing }, _now.AddDays(31));
             Assert.Empty(store.All()["one"]);
@@ -101,6 +101,84 @@ public class SubtitlesTests
         {
             folder.Delete(true);
         }
+    }
+
+    [Theory]
+    [InlineData("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n1\n00:01.000 --> 00:03.000 line:80%\n<c.white>Hello <i>there</i></c>\n", "Hello there")]
+    [InlineData("WEBVTT\r\n\r\n00:01.000 --> 00:03.000\r\n&nbsp;\r\n\r\n00:03.000 --> 00:04.000\r\n- Yes.\r\n", "- Yes.")]
+    [InlineData("WEBVTT\n\nNOTE nothing to say here\n", null)]
+    [InlineData("WEBVTT\n\n00:01.000 --> 00:03.000\n\n", null)]
+    [InlineData("WEBVTT\n\n00:01.000 --> 00:03.000\n<c> </c>&nbsp;\n", null)]
+    [InlineData("", null)]
+    public void WordsAreWhatIsShownOnScreen(string vtt, string? words)
+    {
+        var scan = Listed("en");
+        Assert.Equal(words != null, scan.AddText(vtt));
+        Assert.Equal(words, scan.Words);
+        var track = Assert.Single(scan.Tracks);
+        Assert.Equal(("en", words != null), (track.Language, track.Seen));
+    }
+
+    [Fact]
+    public void OpensTheEnglishTrackIfThereIsOne()
+    {
+        Assert.Equal(("en-GB.m3u8", "en-GB"), Listed("fr", "en-GB", "en").TextTrack);
+        Assert.Equal(("fr.m3u8", "fr"), Listed("fr", "de").TextTrack);
+        Assert.Null(Listed().TextTrack);
+    }
+
+    [Fact]
+    public void ATrackWithWordsIsLeftAloneForAWeek()
+    {
+        var store = new SubtitleStore(() => null);
+        void Check(double day, string? words)
+        {
+            var scan = Listed("en");
+            if (words != null)
+            {
+                scan.AddText("WEBVTT\n\n0:01.000 --> 0:02.000\n" + words);
+            }
+
+            store.Update(new Dictionary<string, SubtitleScan> { ["one"] = scan }, _now.AddDays(day));
+        }
+
+        Assert.True(store.NeedsText("one", _now));
+        Check(0, null);
+        Assert.True(store.NeedsText("one", _now));
+        Check(1, "Hi");
+        Assert.Equal("Subtitles: 1 of 1 channels checked: 1 WebVTT in HLS (1 seen)", store.Summary(["one"]));
+        Assert.False(store.NeedsText("one", _now.AddDays(7)));
+        Assert.True(store.NeedsText("one", _now.AddDays(9)));
+        Check(20, null);
+        Assert.True(store.All()["one"][0].Seen); // still counts after a check in a quiet moment
+        Check(32, null);
+        Assert.False(store.All()["one"][0].Seen); // but not when a month went by
+    }
+
+    [Fact]
+    public void TheLogSaysHowTheTracksTurnedOut()
+    {
+        Assert.Empty(SubtitleScan.TextReport([("Untouched", Listed("en"))]));
+        var words = Listed("en");
+        words.TextOpened = true;
+        words.AddText("WEBVTT\n\n0:01.000 --> 0:02.000\nHi");
+        var quiet = Listed("en");
+        quiet.TextOpened = true;
+        SubtitleScan Broken() => new() { TextProblem = "HTTP 404 fetching subtitle playlist" };
+        Assert.Equal(
+            [
+                (null, "WebVTT tracks looked into: 4; words in 1, none just then in 1, couldn't open 2"),
+                ("A", "Subtitles say: Hi"),
+                ("C", "Couldn't open the WebVTT track: HTTP 404 fetching subtitle playlist (2 channels)")
+            ],
+            SubtitleScan.TextReport([("A", words), ("B", quiet), ("C", Broken()), ("D", Broken())]));
+    }
+
+    private static SubtitleScan Listed(params string[] languages)
+    {
+        var scan = new SubtitleScan();
+        scan.AddHlsMaster("#EXTM3U\n" + string.Concat(languages.Select(l => $"#EXT-X-MEDIA:TYPE=SUBTITLES,LANGUAGE=\"{l}\",URI=\"{l}.m3u8\"\n")));
+        return scan;
     }
 
     /// <summary>MPEG-TS packets with one H.264 picture that carries one caption, <paramref name="padding"/> bytes in.</summary>
