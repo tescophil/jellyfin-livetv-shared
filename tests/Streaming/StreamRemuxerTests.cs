@@ -117,12 +117,4 @@ public class StreamRemuxerTests
             File.Delete(file);
         }
     }
-
-    private sealed class FfmpegFactAttribute : FactAttribute
-    {
-        public FfmpegFactAttribute() => Skip = Path == null ? "ffmpeg isn't installed" : null!;
-
-        public static string? Path { get; } = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(System.IO.Path.PathSeparator)
-            .Select(d => System.IO.Path.Join(d, OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg")).FirstOrDefault(File.Exists);
-    }
 }

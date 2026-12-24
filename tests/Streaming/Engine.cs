@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Net.Http;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Common.Configuration;
@@ -38,6 +39,10 @@ internal static class Engine
         Fake<IConfigurationManager>(m => m.Name == "GetConfiguration" ? new EncodingOptions() : null),
         Source,
         NullLogger<StreamRemuxer>.Instance));
+
+    public static Task<(bool Ok, string? Error)> CheckAsync(FakeWeb web, string url, bool finishedFails, bool decode, StringBuilder? trace) =>
+        new HealthChecker(web, Fake<IMediaEncoder>(m => m.Name == "get_EncoderPath" ? FfmpegFactAttribute.Path : null), Source, NullLogger<HealthChecker>.Instance)
+            .CheckAsync(url, finishedFails, decode, CancellationToken.None, trace);
 
     private static T Fake<T>(Func<MethodInfo, object?> answer)
         where T : class
