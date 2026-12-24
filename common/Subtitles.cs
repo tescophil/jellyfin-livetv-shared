@@ -109,6 +109,17 @@ public sealed partial class SubtitleScan
         }
     }
 
+    /// <summary>Notes subtitles that the service itself says a channel has, outside any playlist or manifest.</summary>
+    /// <param name="format">The format, or just "Captions" when the service doesn't say.</param>
+    /// <param name="source">Where they are: HLS or DASH.</param>
+    /// <param name="example">What the service says, for the log.</param>
+    public void AddListed(string format, string source, string example)
+    {
+        Looked = true;
+        Add(format, string.Empty, source, false);
+        Example ??= example;
+    }
+
     /// <summary>Reads the subtitle tracks a DASH manifest lists.</summary>
     /// <param name="manifest">The manifest.</param>
     public void AddDash(string manifest)

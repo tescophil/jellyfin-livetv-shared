@@ -120,6 +120,15 @@ public class SubtitlesTests
     }
 
     [Fact]
+    public void TakesTheServicesWordForIt()
+    {
+        var scan = new SubtitleScan();
+        scan.AddListed(SubtitleTrack.Ttml, "DASH", "captions application/ttml+xml");
+        Assert.Equal(("TTML", "DASH", false), (scan.Tracks[0].Format, scan.Tracks[0].Source, scan.Tracks[0].Seen));
+        Assert.Equal((true, "captions application/ttml+xml"), (scan.Looked, scan.Example));
+    }
+
+    [Fact]
     public void OpensTheEnglishTrackIfThereIsOne()
     {
         Assert.Equal(("en-GB.m3u8", "en-GB"), Listed("fr", "en-GB", "en").TextTrack);
