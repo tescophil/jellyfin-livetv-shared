@@ -4,6 +4,9 @@ using System.Text.Json;
 
 namespace Jellyfin.Plugin.Shared.Streaming;
 
+// Every plugin has its own copy of this code: only an object of the runtime itself is the same for all of them to lock on.
+#pragma warning disable CA2002
+
 /// <summary>
 /// The last few minutes of subtitles of one running stream, timed on the clock of the stream the plugin sends, for the
 /// Now and Next plugin to draw over the picture. Jellyfin itself can't show subtitles on live channels.
