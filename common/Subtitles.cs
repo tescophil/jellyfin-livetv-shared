@@ -447,6 +447,41 @@ public sealed class SubtitleStore
         }
     }
 
+    /// <summary>The channels that list a text track in which no words were seen yet.</summary>
+    /// <returns>Their keys.</returns>
+    public IReadOnlySet<string> Listed()
+    {
+        var showable = Showable();
+        lock (_lock)
+        {
+            return Loaded().Where(c => !showable.Contains(c.Key) && c.Value.Any(t => t.Format is SubtitleTrack.WebVtt or SubtitleTrack.Ttml)).Select(c => c.Key).ToHashSet();
+        }
+    }
+
+    /// <summary>Notes that words came by while the channel was played, which is as good as the checks finding them.</summary>
+    /// <param name="key">The channel's key.</param>
+    /// <param name="format">The track's format.</param>
+    /// <param name="source">Where the track is from.</param>
+    /// <param name="now">The time (UTC).</param>
+    public void Saw(string key, string format, string source, DateTime now)
+    {
+        lock (_lock)
+        {
+            var all = Loaded();
+            var tracks = all.TryGetValue(key, out var known) ? known : all[key] = new List<SubtitleTrack>();
+            var track = tracks.FirstOrDefault(t => t.Format == format && t.Source == source);
+            if (track == null)
+            {
+                track = new SubtitleTrack { Format = format, Source = source };
+                tracks.Add(track);
+            }
+
+            track.Seen = true;
+            track.Last = track.LastSeen = now;
+            Save();
+        }
+    }
+
     /// <summary>One line for the log about a set of channels.</summary>
     /// <param name="keys">The channels' keys.</param>
     /// <returns>For example "Subtitles: 140 of 362 channels checked: 120 WebVTT in HLS (90 seen), 25 Captions in the video in HLS (12 seen)".</returns>

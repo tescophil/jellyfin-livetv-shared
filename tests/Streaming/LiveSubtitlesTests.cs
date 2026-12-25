@@ -34,7 +34,8 @@ public class LiveSubtitlesTests
     [Fact]
     public void SharesOnlyWhatIsNewAndJoinsWordsThatCarryOn()
     {
-        using var live = new LiveSubtitles("Pluto TV");
+        var told = 0;
+        using var live = new LiveSubtitles("Pluto TV", () => told++);
         Assert.StartsWith("livetv-plutotv-", live.Id, StringComparison.Ordinal);
         Assert.False(live.Wanted);
         var ask = LiveSubtitles.Shared()[live.Id];
@@ -51,6 +52,7 @@ public class LiveSubtitlesTests
         Assert.Equal([(400, 401, "Later")], Cues(live));
         live.Add(402, 403, "Hi\nyou", [("Hi", "#ffff00"), ("\nyou", null)]);
         Assert.Contains("""{"i":5,"s":402,"e":403,"t":"Hi\nyou","p":[["Hi","#ffff00"],["\nyou",null]]}""", live.Answer(4), StringComparison.Ordinal);
+        Assert.Equal(1, told);
         live.Dispose();
         Assert.False(LiveSubtitles.Shared().ContainsKey(live.Id));
     }

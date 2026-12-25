@@ -139,6 +139,18 @@ public class SubtitlesTests
     }
 
     [Fact]
+    public void WordsSeenWhilePlayingCountToo()
+    {
+        var store = new SubtitleStore(() => null);
+        store.Update(new Dictionary<string, SubtitleScan> { ["one"] = Listed("en") }, _now);
+        store.Saw("one", SubtitleTrack.WebVtt, "HLS", _now);
+        store.Saw("new", SubtitleTrack.Ttml, "DASH", _now);
+        Assert.Equal("en", Assert.Single(store.All()["one"]).Language);
+        Assert.Equal(["new", "one"], store.Showable().Order());
+        Assert.Empty(store.Listed());
+    }
+
+    [Fact]
     public void ATrackWithWordsIsLeftAloneForAWeek()
     {
         var store = new SubtitleStore(() => null);
@@ -157,9 +169,11 @@ public class SubtitlesTests
         Check(0, null);
         Assert.True(store.NeedsText("one", _now));
         Assert.Empty(store.Showable()); // listed, but no words yet
+        Assert.Equal(["one"], store.Listed());
         Check(1, "Hi");
         Assert.Equal("Subtitles: 1 of 1 channels checked: 1 WebVTT in HLS (1 seen)", store.Summary(["one"]));
         Assert.Equal(["one"], store.Showable());
+        Assert.Empty(store.Listed());
         Assert.False(store.NeedsText("one", _now.AddDays(7)));
         Assert.True(store.NeedsText("one", _now.AddDays(9)));
         Check(20, null);

@@ -135,10 +135,11 @@ public class StreamRemuxer
     /// fresh stream URL and its timestamps carry on from the old one, so Jellyfin sees one unbroken feed.
     /// </summary>
     /// <param name="getUrl">Returns a stream URL; the argument is true when a brand-new session is wanted.</param>
+    /// <param name="wordsSeen">Told once, when the channel's first subtitle arrives.</param>
     public async Task CopyToAsync(
-        Func<bool, CancellationToken, Task<string>> getUrl, Stream output, string label, CancellationToken ct, ActiveStream? active = null)
+        Func<bool, CancellationToken, Task<string>> getUrl, Stream output, string label, CancellationToken ct, ActiveStream? active = null, Action? wordsSeen = null)
     {
-        using var live = new LiveSubtitles(_source.Name);
+        using var live = new LiveSubtitles(_source.Name, wordsSeen);
         var offset = 0.0;
         var quickFailures = 0;
         var video = PlanVideo(false);

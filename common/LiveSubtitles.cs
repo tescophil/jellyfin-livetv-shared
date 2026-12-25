@@ -24,6 +24,9 @@ public sealed class LiveSubtitles : IDisposable
     /// <summary>Where the plugins' lists of channels that have subtitles hang.</summary>
     public const string SharedChannelsName = "LiveTvSubtitleChannels.v1";
 
+    /// <summary>Where the lists of channels hang that say they have subtitles, but had no words in them when they were checked.</summary>
+    public const string SharedListedName = "LiveTvListedSubtitleChannels.v1";
+
     /// <summary>How long after the last question the subtitles are still fetched.</summary>
     private static readonly TimeSpan WantedFor = TimeSpan.FromSeconds(45);
 
@@ -34,13 +37,16 @@ public sealed class LiveSubtitles : IDisposable
     private readonly List<Cue> _cues = new();
     private long _revision;
     private long _asked = long.MinValue;
+    private Action? _firstWords;
     private bool? _hasTrack;
     private double _edge;
 
     /// <summary>Initializes a new instance of the <see cref="LiveSubtitles"/> class and shares it.</summary>
     /// <param name="service">The service's name, for the id.</param>
-    public LiveSubtitles(string service)
+    /// <param name="firstWords">Told once, when the first subtitle arrives.</param>
+    public LiveSubtitles(string service, Action? firstWords = null)
     {
+        _firstWords = firstWords;
         Id = "livetv-" + string.Concat(service.Where(char.IsAsciiLetterOrDigit)).ToLowerInvariant() + "-"
             + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
         Shared()[Id] = Answer;
@@ -82,15 +88,22 @@ public sealed class LiveSubtitles : IDisposable
     /// by the stream address in the plugin's playlist, which Jellyfin makes its own channel id from.
     /// </summary>
     /// <param name="path">The first part of the plugin's addresses, such as "PlutoTV".</param>
-    /// <param name="channels">Takes the server's address, as in the plugin's tuner, and returns the channels' stream addresses.</param>
-    public static void ShareChannels(string path, Func<string, string[]> channels)
+    /// <param name="channels">Takes the server's address, as in the plugin's tuner, and returns the stream addresses of the channels where words were seen.</param>
+    /// <param name="listed">The same for the channels that only say they have subtitles.</param>
+    public static void ShareChannels(string path, Func<string, string[]> channels, Func<string, string[]> listed)
+    {
+        Share(SharedChannelsName, path, channels);
+        Share(SharedListedName, path, listed);
+    }
+
+    private static void Share(string name, string path, Func<string, string[]> channels)
     {
         lock (typeof(AppDomain))
         {
-            if (AppDomain.CurrentDomain.GetData(SharedChannelsName) is not ConcurrentDictionary<string, Func<string, string[]>> shared)
+            if (AppDomain.CurrentDomain.GetData(name) is not ConcurrentDictionary<string, Func<string, string[]>> shared)
             {
                 shared = new ConcurrentDictionary<string, Func<string, string[]>>();
-                AppDomain.CurrentDomain.SetData(SharedChannelsName, shared);
+                AppDomain.CurrentDomain.SetData(name, shared);
             }
 
             shared[path] = channels;
@@ -124,6 +137,7 @@ public sealed class LiveSubtitles : IDisposable
     /// <param name="parts">The words again in parts of one colour each ("#ffff00", or null for white), when some are coloured.</param>
     public void Add(double start, double end, string text, IReadOnlyList<(string Text, string? Colour)>? parts = null)
     {
+        Interlocked.Exchange(ref _firstWords, null)?.Invoke();
         lock (_lock)
         {
             var same = _cues.FindLast(c => c.Text == text && start <= c.End + 0.3 && end >= c.Start - 0.3);
