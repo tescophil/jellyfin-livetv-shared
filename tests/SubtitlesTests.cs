@@ -126,6 +126,8 @@ public class SubtitlesTests
         scan.AddListed(SubtitleTrack.Ttml, "DASH", "captions application/ttml+xml");
         Assert.Equal(("TTML", "DASH", false), (scan.Tracks[0].Format, scan.Tracks[0].Source, scan.Tracks[0].Seen));
         Assert.Equal((true, "captions application/ttml+xml"), (scan.Looked, scan.Example));
+        scan.AddWords(SubtitleTrack.Ttml, "DASH", "Hello");
+        Assert.Equal(("TTML", true, "Hello"), (Assert.Single(scan.Tracks).Format, scan.Tracks[0].Seen, scan.Words));
     }
 
     [Fact]

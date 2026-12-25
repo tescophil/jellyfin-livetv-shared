@@ -120,6 +120,18 @@ public sealed partial class SubtitleScan
         Example ??= example;
     }
 
+    /// <summary>Notes words that were seen in a track, for services whose tracks the plugin reads itself.</summary>
+    /// <param name="format">The format.</param>
+    /// <param name="source">Where they are: HLS or DASH.</param>
+    /// <param name="words">The words.</param>
+    public void AddWords(string format, string source, string words)
+    {
+        Looked = true;
+        TextOpened = true;
+        Add(format, string.Empty, source, true);
+        Words ??= words.Length > 60 ? words[..60] + "..." : words;
+    }
+
     /// <summary>Reads the subtitle tracks a DASH manifest lists.</summary>
     /// <param name="manifest">The manifest.</param>
     public void AddDash(string manifest)
@@ -425,13 +437,13 @@ public sealed class SubtitleStore
         }
     }
 
-    /// <summary>The channels whose WebVTT track had words in it: those Now and Next can show subtitles for.</summary>
+    /// <summary>The channels with a text track that had words in it: those Now and Next can show subtitles for.</summary>
     /// <returns>Their keys.</returns>
     public IReadOnlySet<string> Showable()
     {
         lock (_lock)
         {
-            return Loaded().Where(c => c.Value.Any(t => t.Format == SubtitleTrack.WebVtt && t.Source == "HLS" && t.Seen)).Select(c => c.Key).ToHashSet();
+            return Loaded().Where(c => c.Value.Any(t => t.Format is SubtitleTrack.WebVtt or SubtitleTrack.Ttml && t.Seen)).Select(c => c.Key).ToHashSet();
         }
     }
 

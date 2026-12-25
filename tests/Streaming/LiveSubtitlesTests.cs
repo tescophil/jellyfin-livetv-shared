@@ -49,6 +49,8 @@ public class LiveSubtitlesTests
         Assert.Equal([(20, 21, "One")], Cues(live, 2));
         live.Add(400, 401, "Later");
         Assert.Equal([(400, 401, "Later")], Cues(live));
+        live.Add(402, 403, "Hi\nyou", [("Hi", "#ffff00"), ("\nyou", null)]);
+        Assert.Contains("""{"i":5,"s":402,"e":403,"t":"Hi\nyou","p":[["Hi","#ffff00"],["\nyou",null]]}""", live.Answer(4), StringComparison.Ordinal);
         live.Dispose();
         Assert.False(LiveSubtitles.Shared().ContainsKey(live.Id));
     }

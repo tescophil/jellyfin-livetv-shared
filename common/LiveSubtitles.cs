@@ -118,14 +118,15 @@ public sealed class LiveSubtitles : IDisposable
     /// <param name="start">When it appears, on the clock of the stream sent to Jellyfin.</param>
     /// <param name="end">When it goes.</param>
     /// <param name="text">The words.</param>
-    public void Add(double start, double end, string text)
+    /// <param name="parts">The words again in parts of one colour each ("#ffff00", or null for white), when some are coloured.</param>
+    public void Add(double start, double end, string text, IReadOnlyList<(string Text, string? Colour)>? parts = null)
     {
         lock (_lock)
         {
             var same = _cues.FindLast(c => c.Text == text && start <= c.End + 0.3 && end >= c.Start - 0.3);
             if (same == null)
             {
-                _cues.Add(new Cue { Id = ++_revision, Revision = _revision, Start = start, End = end, Text = text });
+                _cues.Add(new Cue { Id = ++_revision, Revision = _revision, Start = start, End = end, Text = text, Parts = parts?.Select(p => new[] { p.Text, p.Colour }).ToArray() });
             }
             else if (start < same.Start - 0.01 || end > same.End + 0.01)
             {
@@ -140,7 +141,7 @@ public sealed class LiveSubtitles : IDisposable
 
     /// <summary>Answers Now and Next: what is new since a revision. Asking is also what gets the subtitles fetched.</summary>
     /// <param name="since">The last revision the caller has, 0 for everything kept.</param>
-    /// <returns>JSON: rev, track (null until known), edge, and cues with id, start, end and text.</returns>
+    /// <returns>JSON: rev, track (null until known), edge, and cues with id, start, end, text and coloured parts.</returns>
     public string Answer(long since)
     {
         lock (_lock)
@@ -151,7 +152,7 @@ public sealed class LiveSubtitles : IDisposable
                 rev = _revision,
                 track = _hasTrack,
                 edge = _edge,
-                cues = _cues.Where(c => c.Revision > since).OrderBy(c => c.Start).Select(c => new { i = c.Id, s = Math.Round(c.Start, 3), e = Math.Round(c.End, 3), t = c.Text })
+                cues = _cues.Where(c => c.Revision > since).OrderBy(c => c.Start).Select(c => new { i = c.Id, s = Math.Round(c.Start, 3), e = Math.Round(c.End, 3), t = c.Text, p = c.Parts })
             });
         }
     }
@@ -170,5 +171,7 @@ public sealed class LiveSubtitles : IDisposable
         public double End { get; set; }
 
         public string Text { get; init; } = string.Empty;
+
+        public string?[][]? Parts { get; init; }
     }
 }
