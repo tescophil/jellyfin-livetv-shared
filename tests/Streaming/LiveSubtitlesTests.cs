@@ -11,6 +11,7 @@ using Xunit;
 namespace Jellyfin.LiveTv.Shared.Tests.Streaming;
 
 /// <summary>Subtitles of a running stream: read, timed on the clock of what Jellyfin gets, and shared.</summary>
+[Collection("ffmpeg")]
 public class LiveSubtitlesTests
 {
     private static List<(double Start, double End, string Text)> Cues(LiveSubtitles live, long since = 0)

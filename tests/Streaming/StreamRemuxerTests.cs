@@ -13,6 +13,7 @@ using Xunit;
 namespace Jellyfin.LiveTv.Shared.Tests.Streaming;
 
 /// <summary>Running ffmpeg, and what is sent to Jellyfin.</summary>
+[Collection("ffmpeg")]
 public class StreamRemuxerTests
 {
     [Fact]
