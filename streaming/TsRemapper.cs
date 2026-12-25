@@ -52,6 +52,13 @@ public sealed class TsRemapper
         _audioClock.Other = _videoClock;
     }
 
+    /// <summary>The first picture of the last segment: its timestamp as it came, and as it was written (90 kHz). Null when
+    /// the segment had no picture.</summary>
+    public (long Raw, long Output)? FirstPicture => _videoClock.SegmentFirst;
+
+    /// <summary>The way from one 33-bit timestamp to another, the short way round the wrap.</summary>
+    public static long Signed(long d) => Clock.Signed(d);
+
     /// <summary>Number of times a track was re-anchored because its timestamps jumped.</summary>
     public int Realignments => _videoClock.Realignments + _audioClock.Realignments;
 
@@ -849,6 +856,8 @@ public sealed class TsRemapper
         public string Describe() => _segFirstRaw is { } r
             ? FormattableString.Invariant($"{r / 90000.0:0.000}s->{_segFirstOut / 90000.0:0.000}s")
             : "none";
+
+        public (long Raw, long Output)? SegmentFirst => _segFirstRaw is { } raw ? (raw, _segFirstOut) : null;
 
         /// <summary>Where this track's output ends: its last timestamp plus one frame (or packet) length.</summary>
         public long End => _maxOut + (_isAudio && _step > 0 ? _step : _frame);

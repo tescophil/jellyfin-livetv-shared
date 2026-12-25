@@ -1,0 +1,151 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace Jellyfin.Plugin.Shared.Streaming;
+
+/// <summary>
+/// The last few minutes of subtitles of one running stream, timed on the clock of the stream the plugin sends, for the
+/// Now and Next plugin to draw over the picture. Jellyfin itself can't show subtitles on live channels.
+/// </summary>
+/// <remarks>
+/// Plugins can't see each other's types, so the streams are shared as plain functions in a dictionary that hangs on the
+/// process: the stream's id, which is also its service name in the MPEG-TS, and a function that takes the last revision
+/// the caller has and answers with JSON.
+/// </remarks>
+public sealed class LiveSubtitles : IDisposable
+{
+    /// <summary>Where the dictionary hangs (<see cref="AppDomain.GetData(string)"/>). Now and Next knows this name too.</summary>
+    public const string SharedName = "LiveTvSubtitles.v1";
+
+    /// <summary>How long after the last question the subtitles are still fetched.</summary>
+    private static readonly TimeSpan WantedFor = TimeSpan.FromSeconds(45);
+
+    /// <summary>How long subtitles are kept after they were on screen: players run behind, and can be paused.</summary>
+    private const double KeepSeconds = 300;
+
+    private readonly object _lock = new();
+    private readonly List<Cue> _cues = new();
+    private long _revision;
+    private long _asked = long.MinValue;
+    private bool? _hasTrack;
+    private double _edge;
+
+    /// <summary>Initializes a new instance of the <see cref="LiveSubtitles"/> class and shares it.</summary>
+    /// <param name="service">The service's name, for the id.</param>
+    public LiveSubtitles(string service)
+    {
+        Id = "livetv-" + string.Concat(service.Where(char.IsAsciiLetterOrDigit)).ToLowerInvariant() + "-"
+            + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+        Shared()[Id] = Answer;
+    }
+
+    /// <summary>Gets the stream's id.</summary>
+    public string Id { get; }
+
+    /// <summary>Gets a value indicating whether someone asked for the subtitles lately; without that they aren't fetched.</summary>
+    public bool Wanted
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _asked != long.MinValue && Environment.TickCount64 - _asked < WantedFor.TotalMilliseconds;
+            }
+        }
+    }
+
+    /// <summary>The streams shared by every plugin that has any.</summary>
+    /// <returns>The functions by stream id.</returns>
+    public static ConcurrentDictionary<string, Func<long, string>> Shared()
+    {
+        lock (typeof(AppDomain))
+        {
+            if (AppDomain.CurrentDomain.GetData(SharedName) is not ConcurrentDictionary<string, Func<long, string>> shared)
+            {
+                shared = new ConcurrentDictionary<string, Func<long, string>>();
+                AppDomain.CurrentDomain.SetData(SharedName, shared);
+            }
+
+            return shared;
+        }
+    }
+
+    /// <summary>Notes whether the channel has a subtitle track.</summary>
+    /// <param name="has">Whether it does.</param>
+    public void SetTrack(bool has)
+    {
+        lock (_lock)
+        {
+            _hasTrack = has;
+        }
+    }
+
+    /// <summary>Notes how far the stream sent to Jellyfin has got.</summary>
+    /// <param name="seconds">The latest picture's timestamp.</param>
+    public void SetEdge(double seconds)
+    {
+        lock (_lock)
+        {
+            _edge = seconds;
+        }
+    }
+
+    /// <summary>Adds a subtitle. The same words carrying on from one piece of the track to the next are one subtitle.</summary>
+    /// <param name="start">When it appears, on the clock of the stream sent to Jellyfin.</param>
+    /// <param name="end">When it goes.</param>
+    /// <param name="text">The words.</param>
+    public void Add(double start, double end, string text)
+    {
+        lock (_lock)
+        {
+            var same = _cues.FindLast(c => c.Text == text && start <= c.End + 0.3 && end >= c.Start - 0.3);
+            if (same == null)
+            {
+                _cues.Add(new Cue { Id = ++_revision, Revision = _revision, Start = start, End = end, Text = text });
+            }
+            else if (start < same.Start - 0.01 || end > same.End + 0.01)
+            {
+                same.Start = Math.Min(start, same.Start);
+                same.End = Math.Max(end, same.End);
+                same.Revision = ++_revision;
+            }
+
+            _cues.RemoveAll(c => c.End < Math.Max(_edge, start) - KeepSeconds);
+        }
+    }
+
+    /// <summary>Answers Now and Next: what is new since a revision. Asking is also what gets the subtitles fetched.</summary>
+    /// <param name="since">The last revision the caller has, 0 for everything kept.</param>
+    /// <returns>JSON: rev, track (null until known), edge, and cues with id, start, end and text.</returns>
+    public string Answer(long since)
+    {
+        lock (_lock)
+        {
+            _asked = Environment.TickCount64;
+            return JsonSerializer.Serialize(new
+            {
+                rev = _revision,
+                track = _hasTrack,
+                edge = _edge,
+                cues = _cues.Where(c => c.Revision > since).OrderBy(c => c.Start).Select(c => new { i = c.Id, s = Math.Round(c.Start, 3), e = Math.Round(c.End, 3), t = c.Text })
+            });
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose() => Shared().TryRemove(Id, out _);
+
+    private sealed class Cue
+    {
+        public long Id { get; init; }
+
+        public long Revision { get; set; }
+
+        public double Start { get; set; }
+
+        public double End { get; set; }
+
+        public string Text { get; init; } = string.Empty;
+    }
+}

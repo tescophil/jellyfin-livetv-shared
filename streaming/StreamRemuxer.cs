@@ -91,7 +91,8 @@ public class StreamRemuxer
     /// <summary>The ffmpeg arguments, kept separate so they can be read and tested on their own.</summary>
     /// <param name="offsetSeconds">Added to every output timestamp, so a restarted ffmpeg carries on where the last one stopped.</param>
     /// <param name="video">How to handle the picture; copied when null.</param>
-    public static IReadOnlyList<string> BuildArguments(double offsetSeconds = 0, VideoPlan? video = null)
+    /// <param name="id">The stream's id, sent along as its service name so that Now and Next can tell which stream a player has.</param>
+    public static IReadOnlyList<string> BuildArguments(double offsetSeconds = 0, VideoPlan? video = null, string? id = null)
     {
         video ??= VideoPlan.CopyPlan;
         var args = new List<string> { "-hide_banner", "-nostats", "-loglevel", "warning" };
@@ -119,6 +120,11 @@ public class StreamRemuxer
             args.Add(offsetSeconds.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture));
         }
 
+        if (id != null)
+        {
+            args.AddRange(new[] { "-metadata", "service_name=" + id });
+        }
+
         args.AddRange(new[] { "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1" });
         return args;
     }
@@ -132,6 +138,7 @@ public class StreamRemuxer
     public async Task CopyToAsync(
         Func<bool, CancellationToken, Task<string>> getUrl, Stream output, string label, CancellationToken ct, ActiveStream? active = null)
     {
+        using var live = new LiveSubtitles(_source.Name);
         var offset = 0.0;
         var quickFailures = 0;
         var video = PlanVideo(false);
@@ -159,7 +166,7 @@ public class StreamRemuxer
             }
 
             var runStarted = Environment.TickCount64;
-            var (sent, exitCode, errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, ct).ConfigureAwait(false);
+            var (sent, exitCode, errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, live, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested)
             {
                 break;
@@ -212,7 +219,7 @@ public class StreamRemuxer
 
     /// <summary>Runs one ffmpeg. Returns the seconds of media it sent, its exit code and any error lines.</summary>
     private async Task<(double Sent, int ExitCode, string Errors)> RunOnceAsync(
-        string url, double offset, VideoPlan video, KeepAliveOutput output, string label, ActiveStream? active, CancellationToken ct)
+        string url, double offset, VideoPlan video, KeepAliveOutput output, string label, ActiveStream? active, LiveSubtitles live, CancellationToken ct)
     {
         output.NewSource();
         var psi = new ProcessStartInfo
@@ -224,7 +231,7 @@ public class StreamRemuxer
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        foreach (var arg in BuildArguments(offset, video))
+        foreach (var arg in BuildArguments(offset, video, live.Id))
         {
             psi.ArgumentList.Add(arg);
         }
@@ -241,8 +248,27 @@ public class StreamRemuxer
         // Follow the service's playlist and feed the segments to ffmpeg. When the playlist ends or fails, ffmpeg's input
         // closes, it finishes and exits, and the caller starts over on a fresh session.
         using var feedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var feeder = new HlsFeeder(
-            _httpFactory.CreateClient(MediaBrowser.Common.Net.NamedClient.Default), _source, _logger, label, CaptureDir(label));
+        var http = _httpFactory.CreateClient(MediaBrowser.Common.Net.NamedClient.Default);
+        var tracker = new TsPtsTracker();
+        var firstSent = double.NaN;
+        var feeder = new HlsFeeder(http, _source, _logger, label, CaptureDir(label));
+        var subtitles = new SubtitleFollower(
+            http, _source, live, () => Volatile.Read(ref firstSent) is var sent && !double.IsNaN(sent) && feeder.FirstWritten is { } written ? sent - written : null, label);
+        feeder.Subtitles = subtitles;
+        var follow = Task.Run(async () =>
+        {
+            try
+            {
+                await subtitles.RunAsync(feedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, _source.Name + " stream {Channel}: following the subtitles failed", label);
+            }
+        });
         var feed = Task.Run(async () =>
         {
             var stdin = proc.StandardInput.BaseStream;
@@ -270,7 +296,6 @@ public class StreamRemuxer
             }
         });
 
-        var tracker = new TsPtsTracker();
         var errors = new System.Text.StringBuilder();
         var stderr = Task.Run(async () =>
         {
@@ -377,6 +402,8 @@ public class StreamRemuxer
                 Interlocked.Exchange(ref lastData, Environment.TickCount64);
                 Volatile.Write(ref gotData, true);
                 tracker.Feed(buffer.AsSpan(0, read));
+                Volatile.Write(ref firstSent, tracker.FirstSeconds ?? double.NaN);
+                live.SetEdge(tracker.LastSeconds ?? 0);
                 await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             }
         }
@@ -404,6 +431,7 @@ public class StreamRemuxer
 
         await feedCts.CancelAsync().ConfigureAwait(false);
         await feed.ConfigureAwait(false);
+        await follow.ConfigureAwait(false);
         await watchdog.ConfigureAwait(false);
         await stderr.ConfigureAwait(false);
         if (Volatile.Read(ref stalled))

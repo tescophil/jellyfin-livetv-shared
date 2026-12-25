@@ -110,6 +110,14 @@ public sealed partial class HlsFeeder
 
     private static string Short(Uri uri) => uri.Host + uri.AbsolutePath;
 
+    /// <summary>Told about the channel's subtitle track and each segment sent, when someone may want subtitles.</summary>
+    public SubtitleFollower? Subtitles { get; set; }
+
+    /// <summary>The first picture's timestamp written to ffmpeg, in seconds.</summary>
+    public double? FirstWritten => Volatile.Read(ref _firstWritten) is var first && double.IsNaN(first) ? null : first;
+
+    private double _firstWritten = double.NaN;
+
     /// <summary>Segments written so far.</summary>
     public int Segments { get; private set; }
 
@@ -315,6 +323,18 @@ public sealed partial class HlsFeeder
                         _logger.LogDebug(_source.Name + " stream {Channel}: segment {Seq}: {Info}", _label, seg.Sequence, remapper.Describe());
                     }
 
+                    if (double.IsNaN(_firstWritten))
+                    {
+                        var tracker = new TsPtsTracker();
+                        tracker.Feed(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
+                        Volatile.Write(ref _firstWritten, tracker.FirstSeconds ?? double.NaN);
+                    }
+
+                    if (remapper.FirstPicture is { } picture)
+                    {
+                        Subtitles?.Sent(seg, picture.Raw, picture.Output);
+                    }
+
                     SetStage($"writing segment {seg.Sequence} to ffmpeg");
                     await buffer.CopyToAsync(sink, ct).ConfigureAwait(false);
                 }
@@ -371,6 +391,9 @@ public sealed partial class HlsFeeder
                 .Where(v => !string.Equals(v, variant, StringComparison.Ordinal))
                 .ToList();
             _audioUrl = audio;
+            var tracks = new Subtitles.SubtitleScan();
+            tracks.AddHlsMaster(text);
+            Subtitles?.Follow(tracks.TextTrack is { } track ? new Uri(masterUri, track.Uri).ToString() : null);
             if (_dash == null && DashAdSound.DashUrl(masterUri.OriginalString) != null)
             {
                 _dash = new DashAdSound(_http, _source, masterUri.OriginalString);
@@ -861,7 +884,7 @@ public sealed partial class HlsFeeder
         return key;
     }
 
-    private static byte[] SequenceIv(long sequence)
+    internal static byte[] SequenceIv(long sequence)
     {
         var iv = new byte[16];
         for (var i = 0; i < 8; i++)
@@ -872,7 +895,7 @@ public sealed partial class HlsFeeder
         return iv;
     }
 
-    private static byte[] Decrypt(byte[] data, byte[] key, byte[] iv)
+    internal static byte[] Decrypt(byte[] data, byte[] key, byte[] iv)
     {
         using var aes = Aes.Create();
         aes.Key = key;

@@ -99,7 +99,7 @@ public class StreamRemuxerTests
         }
     }
 
-    private static async Task<byte[]> MakeAsync(string size, int seconds, string[] more)
+    internal static async Task<byte[]> MakeAsync(string size, int seconds, string[] more)
     {
         var file = Path.GetTempFileName();
         try
