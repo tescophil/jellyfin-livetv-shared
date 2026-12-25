@@ -16,7 +16,7 @@ Code shared by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jel
 | `LogoCanvas.cs` | Puts channel logos on evenly sized cards |
 | `Subtitles.cs` | Finds and remembers which channels carry subtitles, in what form, and whether words were seen in them |
 | `RefreshStatus.cs` | What a settings page shows while channels refresh, taken from Jellyfin's own task so it matches the dashboard |
-| `EndedProgrammes.cs` | Clears ended programmes out of Jellyfin's guide in bulk, so its guide refresh doesn't delete them one by one (Jellyfin 12) |
+| `EndedProgrammes.cs` | Clears the plugin's own ended programmes out of Jellyfin's guide in bulk, so its guide refresh doesn't delete them one by one (Jellyfin 12) |
 | `ProgrammeKinds.cs` | Sorts programmes into Movies, Sports, News and Kids |
 
 `Common.props` compiles them all. A plugin's project file imports it, so a new file here needs no change there.
