@@ -425,6 +425,16 @@ public sealed class SubtitleStore
         }
     }
 
+    /// <summary>The channels whose WebVTT track had words in it: those Now and Next can show subtitles for.</summary>
+    /// <returns>Their keys.</returns>
+    public IReadOnlySet<string> Showable()
+    {
+        lock (_lock)
+        {
+            return Loaded().Where(c => c.Value.Any(t => t.Format == SubtitleTrack.WebVtt && t.Source == "HLS" && t.Seen)).Select(c => c.Key).ToHashSet();
+        }
+    }
+
     /// <summary>One line for the log about a set of channels.</summary>
     /// <param name="keys">The channels' keys.</param>
     /// <returns>For example "Subtitles: 140 of 362 channels checked: 120 WebVTT in HLS (90 seen), 25 Captions in the video in HLS (12 seen)".</returns>

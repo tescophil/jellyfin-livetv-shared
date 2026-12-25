@@ -18,6 +18,9 @@ public sealed class LiveSubtitles : IDisposable
     /// <summary>Where the dictionary hangs (<see cref="AppDomain.GetData(string)"/>). Now and Next knows this name too.</summary>
     public const string SharedName = "LiveTvSubtitles.v1";
 
+    /// <summary>Where the plugins' lists of channels that have subtitles hang.</summary>
+    public const string SharedChannelsName = "LiveTvSubtitleChannels.v1";
+
     /// <summary>How long after the last question the subtitles are still fetched.</summary>
     private static readonly TimeSpan WantedFor = TimeSpan.FromSeconds(45);
 
@@ -68,6 +71,26 @@ public sealed class LiveSubtitles : IDisposable
             }
 
             return shared;
+        }
+    }
+
+    /// <summary>
+    /// Shares which of a plugin's channels have subtitles that can be shown, for the CC badge in Now and Next. Channels go
+    /// by the stream address in the plugin's playlist, which Jellyfin makes its own channel id from.
+    /// </summary>
+    /// <param name="path">The first part of the plugin's addresses, such as "PlutoTV".</param>
+    /// <param name="channels">Takes the server's address, as in the plugin's tuner, and returns the channels' stream addresses.</param>
+    public static void ShareChannels(string path, Func<string, string[]> channels)
+    {
+        lock (typeof(AppDomain))
+        {
+            if (AppDomain.CurrentDomain.GetData(SharedChannelsName) is not ConcurrentDictionary<string, Func<string, string[]>> shared)
+            {
+                shared = new ConcurrentDictionary<string, Func<string, string[]>>();
+                AppDomain.CurrentDomain.SetData(SharedChannelsName, shared);
+            }
+
+            shared[path] = channels;
         }
     }
 

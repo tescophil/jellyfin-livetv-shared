@@ -154,8 +154,10 @@ public class SubtitlesTests
         Assert.True(store.NeedsText("one", _now));
         Check(0, null);
         Assert.True(store.NeedsText("one", _now));
+        Assert.Empty(store.Showable()); // listed, but no words yet
         Check(1, "Hi");
         Assert.Equal("Subtitles: 1 of 1 channels checked: 1 WebVTT in HLS (1 seen)", store.Summary(["one"]));
+        Assert.Equal(["one"], store.Showable());
         Assert.False(store.NeedsText("one", _now.AddDays(7)));
         Assert.True(store.NeedsText("one", _now.AddDays(9)));
         Check(20, null);
