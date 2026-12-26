@@ -21,6 +21,7 @@ Code shared by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jel
 | `TsPtsTracker.cs` | Reads the picture timestamps of an MPEG-TS stream as it passes |
 | `RefreshStatus.cs` | What a settings page shows while channels refresh, taken from Jellyfin's own task so it matches the dashboard |
 | `EndedProgrammes.cs` | Clears the plugin's own ended programmes out of Jellyfin's guide in bulk, so its guide refresh doesn't delete them one by one (Jellyfin 12) |
+| `OwnTuner.cs` | Tells the plugin's own channels from other tuners' channels of the same name, by Jellyfin's channel id |
 | `ProgrammeKinds.cs` | Sorts programmes into Movies, Sports, News and Kids |
 
 `Common.props` compiles them all. A plugin's project file imports it, so a new file here needs no change there.

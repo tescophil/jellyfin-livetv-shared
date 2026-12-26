@@ -11,20 +11,17 @@
 // are left to Jellyfin. Its own refresh asks for the guide from an hour ago onwards, so it would delete the same ones.
 // Recordings are separate items and are not touched.
 //
-// Which channels are the plugin's: Jellyfin starts the id of an M3U channel with "m3u_" and the MD5 of its tuner's address.
+// Which channels are the plugin's: see OwnTuner.cs.
 //
 // Jellyfin 12 only: on 10.11 the bulk delete also deletes the items' files, so there it is left to Jellyfin.
 
 using System.Diagnostics;
-using System.Globalization;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Common.Configuration;
-using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.LiveTv;
-using MediaBrowser.Model.LiveTv;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Shared.Guide;
@@ -119,12 +116,8 @@ public static class EndedProgrammes
 
     private static HashSet<Guid> OwnChannels(ILibraryManager library, IConfigurationManager config, string playlistPath)
     {
-        var options = (LiveTvOptions)config.GetConfiguration("livetv");
-        var prefixes = (options.TunerHosts ?? [])
-            .Where(t => (t.Url ?? string.Empty).Contains(playlistPath, StringComparison.OrdinalIgnoreCase))
-            .Select(t => "m3u_" + t.Url.GetMD5().ToString("N", CultureInfo.InvariantCulture))
-            .ToList();
-        return prefixes.Count == 0
+        var tuner = OwnTuner.Find(config, playlistPath);
+        return !tuner.Exists
             ? []
             : library.GetItemList(new InternalItemsQuery
                 {
@@ -132,7 +125,7 @@ public static class EndedProgrammes
                     GroupByPresentationUniqueKey = false,
                     DtoOptions = new DtoOptions(false) { EnableImages = false }
                 })
-                .Where(c => prefixes.Any(p => (c.ExternalId ?? string.Empty).StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                .Where(c => tuner.Has(c.ExternalId))
                 .Select(c => c.Id)
                 .ToHashSet();
     }
