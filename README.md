@@ -16,6 +16,8 @@ Code shared by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jel
 | `LogoCanvas.cs` | Puts channel logos on evenly sized cards |
 | `Subtitles.cs` | Finds and remembers which channels carry subtitles, in what form, and whether words were seen in them |
 | `LiveSubtitles.cs` | Keeps the last minutes of those subtitles and shares them with the Now and Next plugin |
+| `RecordingSubtitles.cs` | Saves those subtitles as an `.srt` file next to each of Jellyfin's recordings, any number at once |
+| `RecordedTs.cs` | Reads from a recorded file which stream it is a copy of, and when it starts and ends |
 | `TsPtsTracker.cs` | Reads the picture timestamps of an MPEG-TS stream as it passes |
 | `RefreshStatus.cs` | What a settings page shows while channels refresh, taken from Jellyfin's own task so it matches the dashboard |
 | `EndedProgrammes.cs` | Clears the plugin's own ended programmes out of Jellyfin's guide in bulk, so its guide refresh doesn't delete them one by one (Jellyfin 12) |
@@ -60,6 +62,12 @@ A plugin has to be cloned with `git clone --recurse-submodules`, or have `git su
 
 - Nothing specific to one plugin: pass it in instead.
 - It has to build for Jellyfin 12 and 10.11 without compiler warnings, which the BBC plugin treats as errors.
+
+## Subtitles with recordings
+
+A plugin turns this on by registering a `RecordingSubtitlesOptions` and `RecordingSubtitles` as a hosted service. A
+recording is matched to a stream by the id inside the recorded file, never by channel, so overlapping recordings and
+viewers of one channel can't get mixed up, and each plugin only finds its own streams.
 
 ## Tests
 

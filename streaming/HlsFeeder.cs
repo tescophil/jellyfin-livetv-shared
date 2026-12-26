@@ -393,7 +393,7 @@ public sealed partial class HlsFeeder
             _audioUrl = audio;
             var tracks = new Subtitles.SubtitleScan();
             tracks.AddHlsMaster(text);
-            Subtitles?.Follow(tracks.TextTrack is { } track ? new Uri(masterUri, track.Uri).ToString() : null);
+            Subtitles?.Follow(tracks.TextTrack is { } track ? new Uri(masterUri, track.Uri).ToString() : null, tracks.TextTrack?.Language);
             if (_dash == null && DashAdSound.DashUrl(masterUri.OriginalString) != null)
             {
                 _dash = new DashAdSound(_http, _source, masterUri.OriginalString);
