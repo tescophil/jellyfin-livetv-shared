@@ -21,6 +21,7 @@ public sealed class SubtitleFollower
     private readonly object _lock = new();
     private readonly List<Mark> _marks = new();
     private readonly HashSet<string> _done = new();
+    private readonly Dictionary<string, int> _tries = new();
     private readonly Dictionary<string, byte[]> _keys = new();
     private string? _playlist;
     private Way? _way;
@@ -61,9 +62,11 @@ public sealed class SubtitleFollower
 
     /// <summary>Says which track to follow.</summary>
     /// <param name="playlist">The track's playlist, or null when the channel has none.</param>
-    public void Follow(string? playlist)
+    /// <param name="language">Its language, if the service says.</param>
+    public void Follow(string? playlist, string? language = null)
     {
         _live.SetTrack(playlist != null);
+        _live.Language = language ?? _live.Language;
         lock (_lock)
         {
             _playlist = playlist;
@@ -142,9 +145,24 @@ public sealed class SubtitleFollower
                 continue;
             }
 
-            // Once tried, a piece is done with: a late subtitle is no use, and the next piece is on its way.
+            // Once tried, a piece is done with: a late subtitle is no use to a viewer, and the next piece is on its way.
+            // A recording can still use it, so then a piece that failed gets two more tries.
             _done.Add(id);
-            var data = await DownloadAsync(piece, ct).ConfigureAwait(false);
+            byte[] data;
+            try
+            {
+                data = await DownloadAsync(piece, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException && _live.Recorded)
+            {
+                if ((_tries[id] = _tries.GetValueOrDefault(id) + 1) < 3)
+                {
+                    _done.Remove(id);
+                }
+
+                throw;
+            }
+
             if (WebVtt.Parse(Encoding.UTF8.GetString(data)) is { } vtt)
             {
                 Add(vtt, piece, mark, added);
@@ -158,6 +176,7 @@ public sealed class SubtitleFollower
         if (_done.Count > 2000)
         {
             _done.Clear();
+            _tries.Clear();
         }
 
         return Math.Clamp(list.TargetDuration / 2.0, 1, 4);

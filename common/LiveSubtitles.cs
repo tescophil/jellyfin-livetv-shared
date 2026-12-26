@@ -9,7 +9,8 @@ namespace Jellyfin.Plugin.Shared.Streaming;
 
 /// <summary>
 /// The last few minutes of subtitles of one running stream, timed on the clock of the stream the plugin sends, for the
-/// Now and Next plugin to draw over the picture. Jellyfin itself can't show subtitles on live channels.
+/// Now and Next plugin to draw over the picture, and for <see cref="RecordingSubtitles"/> to save with recordings.
+/// Jellyfin itself can't show subtitles on live channels.
 /// </summary>
 /// <remarks>
 /// Plugins can't see each other's types, so the streams are shared as plain functions in a dictionary that hangs on the
@@ -34,12 +35,15 @@ public sealed class LiveSubtitles : IDisposable
     private const double KeepSeconds = 300;
 
     private readonly object _lock = new();
+    private readonly List<Recorder> _recorders = new();
     private readonly List<Cue> _cues = new();
     private long _revision;
     private long _asked = long.MinValue;
     private Action? _firstWords;
     private bool? _hasTrack;
     private double _edge;
+    private string? _language;
+    private bool _closed;
 
     /// <summary>Initializes a new instance of the <see cref="LiveSubtitles"/> class and shares it.</summary>
     /// <param name="service">The service's name, for the id.</param>
@@ -50,19 +54,81 @@ public sealed class LiveSubtitles : IDisposable
         Id = "livetv-" + string.Concat(service.Where(char.IsAsciiLetterOrDigit)).ToLowerInvariant() + "-"
             + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
         Shared()[Id] = Answer;
+        Running[Id] = this;
     }
+
+    /// <summary>Gets this plugin's own running streams, by id.</summary>
+    public static ConcurrentDictionary<string, LiveSubtitles> Running { get; } = new();
 
     /// <summary>Gets the stream's id.</summary>
     public string Id { get; }
 
-    /// <summary>Gets a value indicating whether someone asked for the subtitles lately; without that they aren't fetched.</summary>
+    /// <summary>Gets a value indicating whether the subtitles are being saved with a recording.</summary>
+    public bool Recorded
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _recorders.Count > 0;
+            }
+        }
+    }
+
+    /// <summary>Gets a value indicating whether the stream has stopped.</summary>
+    public bool Closed
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _closed;
+            }
+        }
+    }
+
+    /// <summary>Gets how far the stream has got, in seconds.</summary>
+    public double Edge
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _edge;
+            }
+        }
+    }
+
+    /// <summary>Gets or sets the subtitles' language, such as "en", or null when the service doesn't say.</summary>
+    public string? Language
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _language;
+            }
+        }
+
+        set
+        {
+            // "en-GB" is just "en" here, and "und" says nothing.
+            var code = value?.Split('-', '_')[0].Trim().ToLowerInvariant();
+            lock (_lock)
+            {
+                _language = code is { Length: 2 or 3 } and not "und" && code.All(char.IsAsciiLetter) ? code : null;
+            }
+        }
+    }
+
+    /// <summary>Gets a value indicating whether someone asked for the subtitles lately, or they are being recorded; without that they aren't fetched.</summary>
     public bool Wanted
     {
         get
         {
             lock (_lock)
             {
-                return _asked != long.MinValue && Environment.TickCount64 - _asked < WantedFor.TotalMilliseconds;
+                return _recorders.Count > 0 || (_asked != long.MinValue && Environment.TickCount64 - _asked < WantedFor.TotalMilliseconds);
             }
         }
     }
@@ -143,13 +209,23 @@ public sealed class LiveSubtitles : IDisposable
             var same = _cues.FindLast(c => c.Text == text && start <= c.End + 0.3 && end >= c.Start - 0.3);
             if (same == null)
             {
-                _cues.Add(new Cue { Id = ++_revision, Revision = _revision, Start = start, End = end, Text = text, Parts = parts?.Select(p => new[] { p.Text, p.Colour }).ToArray() });
+                same = new Cue { Id = ++_revision, Revision = _revision, Start = start, End = end, Text = text, Parts = parts?.Select(p => new[] { p.Text, p.Colour }).ToArray() };
+                _cues.Add(same);
             }
             else if (start < same.Start - 0.01 || end > same.End + 0.01)
             {
                 same.Start = Math.Min(start, same.Start);
                 same.End = Math.Max(end, same.End);
                 same.Revision = ++_revision;
+            }
+            else
+            {
+                return;
+            }
+
+            foreach (var recorder in _recorders)
+            {
+                recorder.Heard(same.Id, same.Start, same.End, same.Text);
             }
 
             _cues.RemoveAll(c => c.End < Math.Max(_edge, start) - KeepSeconds);
@@ -174,8 +250,52 @@ public sealed class LiveSubtitles : IDisposable
         }
     }
 
+    /// <summary>
+    /// Passes on every subtitle from now until the result is disposed, starting with those still kept, and has them
+    /// fetched meanwhile. Any number can do this at once, whether or not someone is also watching with subtitles on.
+    /// </summary>
+    /// <param name="heard">Told the subtitle's id, start, end and words. Told again with the same id when its times change.</param>
+    /// <returns>Dispose it to stop.</returns>
+    public IDisposable Record(Action<long, double, double, string> heard)
+    {
+        var recorder = new Recorder(this, heard);
+        lock (_lock)
+        {
+            foreach (var cue in _cues)
+            {
+                heard(cue.Id, cue.Start, cue.End, cue.Text);
+            }
+
+            _recorders.Add(recorder);
+        }
+
+        return recorder;
+    }
+
     /// <inheritdoc />
-    public void Dispose() => Shared().TryRemove(Id, out _);
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            _closed = true;
+        }
+
+        Shared().TryRemove(Id, out _);
+        Running.TryRemove(Id, out _);
+    }
+
+    private sealed class Recorder(LiveSubtitles live, Action<long, double, double, string> heard) : IDisposable
+    {
+        public Action<long, double, double, string> Heard { get; } = heard;
+
+        public void Dispose()
+        {
+            lock (live._lock)
+            {
+                live._recorders.Remove(this);
+            }
+        }
+    }
 
     private sealed class Cue
     {
