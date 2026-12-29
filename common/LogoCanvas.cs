@@ -9,7 +9,8 @@ namespace Jellyfin.Plugin.Shared.Logos;
 /// used as it is was cropped (tall logos) or ran into the edges (logos with no space around them).
 /// <para>
 /// Empty transparent space around the logo is trimmed first, so logos that come with their own padding end up the
-/// same size as logos that don't. Dark logos get a light background so they stay visible.
+/// same size as logos that don't. Dark logos get a light background so they stay visible, but not logos that bring a
+/// background of their own, such as a square tile: those can be read on any card.
 /// </para>
 /// <para>
 /// There is also a tall 2:3 card for films, because Jellyfin's Movies list shows poster-shaped cards and cut the
@@ -21,7 +22,7 @@ namespace Jellyfin.Plugin.Shared.Logos;
 public static class LogoCanvas
 {
     /// <summary>Bumped whenever the look changes, so saved pictures get new file names and Jellyfin reloads them.</summary>
-    public const int Version = 2;
+    public const int Version = 3;
 
     private const int Width = 640;
     private const int Height = 360;
@@ -34,6 +35,9 @@ public static class LogoCanvas
     private const float MaxTallWidthShare = 0.80f;
     private const float MaxTallHeightShare = 0.50f;
     private const float CornerRadius = 10f;
+
+    /// <summary>The share of its box a logo has to fill to count as having a background of its own. A tile with rounded corners does.</summary>
+    private const double OwnBackgroundShare = 0.85;
 
     private static readonly SKColor DarkBackground = new(0x26, 0x26, 0x26);
     private static readonly SKColor LightBackground = new(0xE8, 0xE8, 0xE8);
@@ -77,7 +81,7 @@ public static class LogoCanvas
             return null;
         }
 
-        var (bounds, luminance) = Measure(bitmap);
+        var (bounds, luminance, filled) = Measure(bitmap);
         if (bounds.IsEmpty)
         {
             return null;
@@ -87,7 +91,7 @@ public static class LogoCanvas
         var (widthShare, heightShare) = tall ? (MaxTallWidthShare, MaxTallHeightShare) : (MaxWidthShare, MaxHeightShare);
         using var surface = SKSurface.Create(new SKImageInfo(cardWidth, cardHeight, SKColorType.Rgba8888, SKAlphaType.Premul));
         var canvas = surface.Canvas;
-        canvas.Clear(luminance < 0.22 ? LightBackground : DarkBackground);
+        canvas.Clear(luminance < 0.22 && filled < OwnBackgroundShare ? LightBackground : DarkBackground);
 
         var scale = Math.Min(cardWidth * widthShare / bounds.Width, cardHeight * heightShare / bounds.Height);
         var w = bounds.Width * scale;
@@ -106,13 +110,14 @@ public static class LogoCanvas
         return png?.ToArray();
     }
 
-    /// <summary>The box around the logo's visible pixels, and their average brightness (0 black to 1 white).</summary>
-    private static (SKRectI Bounds, double Luminance) Measure(SKBitmap bitmap)
+    /// <summary>The box around the logo's visible pixels, their average brightness (0 black to 1 white), and the share of the box that is solid.</summary>
+    private static (SKRectI Bounds, double Luminance, double Filled) Measure(SKBitmap bitmap)
     {
         var pixels = bitmap.GetPixelSpan();
         int w = bitmap.Width, h = bitmap.Height;
         int left = w, top = h, right = -1, bottom = -1;
         double sum = 0, weight = 0;
+        long solid = 0;
         for (var y = 0; y < h; y++)
         {
             var row = y * w * 4;
@@ -132,11 +137,13 @@ public static class LogoCanvas
                 var alpha = a / 255.0;
                 sum += alpha * ((0.2126 * pixels[i]) + (0.7152 * pixels[i + 1]) + (0.0722 * pixels[i + 2])) / 255.0;
                 weight += alpha;
+                solid += a >= 240 ? 1 : 0;
             }
         }
 
         return right < 0
-            ? (SKRectI.Empty, 0)
-            : (new SKRectI(left, top, right + 1, bottom + 1), weight > 0 ? sum / weight : 0);
+            ? (SKRectI.Empty, 0, 0)
+            : (new SKRectI(left, top, right + 1, bottom + 1), weight > 0 ? sum / weight : 0,
+                (double)solid / ((right + 1 - left) * (bottom + 1 - top)));
     }
 }
