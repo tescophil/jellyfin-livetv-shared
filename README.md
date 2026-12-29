@@ -1,8 +1,9 @@
 # Jellyfin Live TV shared code
 
-Code shared by three Jellyfin plugins: [BBC TV](https://github.com/tescophil/jellyfin-plugin-bbc-livetv),
-[Pluto TV](https://github.com/tescophil/jellyfin-plugin-plutotv) and
-[Plex TV](https://github.com/tescophil/jellyfin-plugin-plextv).
+Code shared by four Jellyfin plugins: [BBC TV](https://github.com/tescophil/jellyfin-plugin-bbc-livetv),
+[Pluto TV](https://github.com/tescophil/jellyfin-plugin-plutotv),
+[Plex TV](https://github.com/tescophil/jellyfin-plugin-plextv) and
+[Samsung TV](https://github.com/tescophil/jellyfin-plugin-samsungtv).
 
 **This is not a plugin, and there is nothing here to install.** Each plugin builds this code into itself.
 

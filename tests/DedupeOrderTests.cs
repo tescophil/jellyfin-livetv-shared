@@ -69,6 +69,28 @@ public sealed class DedupeOrderTests : IDisposable
         Assert.Contains((await CheckAsync(_pluto)).Notes, n => n.Contains("same order", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ANewPluginTheOthersListsDontName_GivesWay_AndNothingIsLost(bool newOneFirst)
+    {
+        // Pluto and Plex were saved before the Samsung plugin existed; only Samsung's own list names all of them.
+        await SettleAsync(PlutoFirst);
+        var samsung = Add("Samsung", "COPS", "Plex Only", "Samsung Only");
+        for (var i = 0; i < 3; i++)
+        {
+            foreach (var side in newOneFirst ? new[] { samsung, _pluto, _plex } : new[] { samsung, _plex, _pluto })
+            {
+                await CheckAsync(side);
+                _sides.ForEach(s => s.InJellyfin = s.Listed.ToList());
+            }
+        }
+
+        Assert.Equal(["COPS", "Haunt TV", "Pluto Only"], _pluto.Listed);
+        Assert.Equal(["Plex Only"], _plex.Listed);
+        Assert.Equal(["Samsung Only"], samsung.Listed);
+    }
+
     [Fact]
     public async Task ACopyThatFailsOrIsOnTheAlwaysSkipList_DoesNotCount()
     {

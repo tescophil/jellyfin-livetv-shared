@@ -1,10 +1,10 @@
-// ChannelDedupe.cs - shared duplicate-channel check for tescophil's Jellyfin Live TV plugins (BBC, Pluto TV, Plex TV).
+// ChannelDedupe.cs - shared duplicate-channel check for tescophil's Jellyfin Live TV plugins (BBC, Pluto TV, Plex TV, Samsung TV).
 //
 // Self-contained: it needs only the BCL, Jellyfin.Controller and Microsoft.Extensions.Logging. Each plugin compiles it
 // into its own assembly, so the identical type names never clash.
 //
 // How it works
-// - Every plugin has a priority list (default "BBC", "Pluto", "Plex", highest first). A plugin's own place in it is
+// - Every plugin has a priority list (default "BBC", "Pluto", "Plex", "Samsung", highest first). A plugin's own place in it is
 //   found from its name.
 // - The other copies of a channel are read from the channels Jellyfin's Live TV already has from the other tuners
 //   (any tuner type: M3U, HDHomeRun...). The plugin never changes those tuners or their channels.
@@ -13,6 +13,8 @@
 //   priority the channels the other plugin is about to bring back would be missing from it and end up listed twice.
 // - Two plugins that each put the other one higher would both leave a channel out. Each shares its priority list, and
 //   when the lists disagree like that neither gives way: listed twice, with a note, rather than lost.
+//   A list that doesn't name a plugin at all (saved before that plugin existed) isn't a disagreement: the plugin whose
+//   list names both gives way, and the other one sees that and keeps its copy.
 // - A plugin only leaves a channel out of its own playlist and guide when a HIGHER-priority source has a WORKING copy
 //   of it. Lower-priority sources never make a plugin skip anything, so the plugins can't skip each other's copies.
 // - "Working" comes from the other plugin's own stream checks when it publishes them (see Publish: a small JSON file
@@ -47,7 +49,7 @@ namespace Jellyfin.Plugin.Shared.LiveTvDedupe;
 public sealed class DedupeSettings
 {
     /// <summary>The built-in priority list, highest first.</summary>
-    public const string DefaultPriority = "BBC\nPluto\nPlex";
+    public const string DefaultPriority = "BBC\nPluto\nPlex\nSamsung";
 
     public bool Enabled { get; set; } = true;
 
@@ -806,7 +808,10 @@ public sealed class ChannelDedupe
 
             // Its own list says we go first while ours says it does: if both gave way the channel would be on neither.
             var theirLines = PriorityLines(board.Priority);
-            if (rank < selfRank && board.CheckOn && Rank(theirLines, selfDescription) < Rank(theirLines, board.Source))
+            // A list saved before this plugin existed doesn't name it, which counts as "above everything" but was never chosen.
+            // When our list names them we can safely give way: they read our list too, and keep their copy because of it.
+            var neverHeardOfUs = Rank(theirLines, selfDescription) == -1 && rank >= 0 && lines[rank] != "*";
+            if (rank < selfRank && board.CheckOn && !neverHeardOfUs && Rank(theirLines, selfDescription) < Rank(theirLines, board.Source))
             {
                 result.Notes.Add($"{source} puts {_selfName} above itself in its own priority list, so nothing is left out for it. Set the same order in both plugins");
                 continue;
@@ -829,7 +834,7 @@ public sealed class ChannelDedupe
 
     // ------------------------------------------------------------------ the other copies' guides
 
-    private static readonly string[] OwnGuides = { "/BbcLiveTv/guide.xml", "/PlutoTV/guide.xml", "/PlexTV/guide.xml" };
+    private static readonly string[] OwnGuides = { "/BbcLiveTv/guide.xml", "/PlutoTV/guide.xml", "/PlexTV/guide.xml", "/SamsungTV/guide.xml" };
 
     /// <summary>
     /// Programmes for the given channels, from the XMLTV guides in Live TV. These plugins' own guides are asked for
