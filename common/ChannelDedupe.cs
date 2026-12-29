@@ -813,7 +813,12 @@ public sealed class ChannelDedupe
             var neverHeardOfUs = Rank(theirLines, selfDescription) == -1 && rank >= 0 && lines[rank] != "*";
             if (rank < selfRank && board.CheckOn && !neverHeardOfUs && Rank(theirLines, selfDescription) < Rank(theirLines, board.Source))
             {
-                result.Notes.Add($"{source} puts {_selfName} above itself in its own priority list, so nothing is left out for it. Set the same order in both plugins");
+                // Not worth a note when our list just doesn't name them: they give way to us, which settles it.
+                if (rank != -1)
+                {
+                    result.Notes.Add($"{source} puts {_selfName} above itself in its own priority list, so nothing is left out for it. Set the same order in both plugins");
+                }
+
                 continue;
             }
 

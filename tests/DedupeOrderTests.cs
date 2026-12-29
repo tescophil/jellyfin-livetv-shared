@@ -89,6 +89,10 @@ public sealed class DedupeOrderTests : IDisposable
         Assert.Equal(["COPS", "Haunt TV", "Pluto Only"], _pluto.Listed);
         Assert.Equal(["Plex Only"], _plex.Listed);
         Assert.Equal(["Samsung Only"], samsung.Listed);
+        foreach (var side in _sides)
+        {
+            Assert.Empty((await CheckAsync(side)).Notes);
+        }
     }
 
     [Fact]
