@@ -31,7 +31,7 @@ namespace Jellyfin.Plugin.Shared.Streaming;
 /// same details from the same stream, without the wait. When anything goes wrong here Jellyfin does it all itself, as before.
 /// <para>
 /// Jellyfin keeps whatever it finds. If the stream was broken just then, that is a picture without a size, and the channel
-/// doesn't start for 30 days, even when the stream is fine again. Such a file is replaced; any other is never touched.
+/// doesn't start for 30 days, even when the stream is fine again. Such a file is removed; any other is never touched.
 /// </para>
 /// </remarks>
 public sealed class FirstOpen
@@ -129,6 +129,7 @@ public sealed class FirstOpen
                 }
 
                 _logger.LogInformation("Jellyfin's saved details of {Channel} have no picture size, so it can't start; examining it again", label);
+                File.Delete(file);
                 return file;
             }
 
@@ -200,7 +201,7 @@ public sealed class FirstOpen
                 File.SetLastWriteTimeUtc(made, DateTime.UtcNow.AddHours(-(Convert.ToInt32(Path.GetFileName(file)[..4], 16) % (14 * 24))));
             }
 
-            File.Move(made, file, true);
+            File.Move(made, file, false);
             _logger.Log(
                 ahead ? LogLevel.Debug : LogLevel.Information,
                 "First time {Channel} is opened: saved its details for Jellyfin in {Seconds:0.0}s, which saves its three-second wait", label, clock.Elapsed.TotalSeconds);
