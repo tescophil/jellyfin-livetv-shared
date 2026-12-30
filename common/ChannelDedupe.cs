@@ -27,6 +27,9 @@
 //   schedule proves nothing. A similar name ("The Wicked Tuna Channel" and "Wicked Tuna") is a duplicate only when the
 //   guides show mostly the same programmes, whatever time each is on. The other copy's guide is read from the XMLTV guides set up in Live TV, so it
 //   works for any tuner.
+// - A service can also list one channel twice itself ("Action 2" and "Action+"). With OwnCopies on, a plugin leaves out
+//   its own extra copies too. Names prove nothing there, so they only have to share a word; the guides have to show the
+//   same programmes at the same times. One that works is kept, the first in the list if several do.
 // - Always-keep and always-skip lists override the check for single channels.
 
 using System.Collections.Concurrent;
@@ -71,6 +74,12 @@ public sealed class DedupeSettings
 
     /// <summary>Also match similar names when their guides show the same programmes: see <see cref="ScheduleCompare"/>.</summary>
     public bool CompareSchedules { get; set; } = true;
+
+    /// <summary>
+    /// Also leave out this plugin's own channels that are another of its channels under a second name, going by their
+    /// schedules (needs <see cref="CompareSchedules"/>). Not for a service with regional versions, which share most of theirs.
+    /// </summary>
+    public bool OwnCopies { get; set; }
 
     /// <summary>Channel names (or keys) never skipped, one per line.</summary>
     public string AlwaysKeep { get; set; } = string.Empty;
@@ -127,7 +136,7 @@ public sealed class DedupeSkip
 
     public string Name { get; set; } = string.Empty;
 
-    /// <summary>"name", "guide id", "always-skip list".</summary>
+    /// <summary>"name", "similar name", "guide id", "same schedule", "always-skip list".</summary>
     public string MatchedBy { get; set; } = string.Empty;
 
     /// <summary>What <see cref="MatchedBy"/> says for a channel on the always-skip list.</summary>
@@ -172,6 +181,12 @@ public static class ScheduleCompare
 {
     /// <summary>From this percentage, channels with similar names are the same channel.</summary>
     public const int ClearlySame = 70;
+
+    /// <summary>From this percentage at the same times, two channels of one service are the same channel.</summary>
+    public const int SameChannel = 90;
+
+    /// <summary>How far apart the starts of one programme may be in <see cref="PercentAtSameTimes"/>.</summary>
+    private static readonly TimeSpan StartsApart = TimeSpan.FromMinutes(5);
 
     /// <summary>How far back and ahead of now programmes are compared.</summary>
     internal static readonly TimeSpan Back = TimeSpan.FromHours(6);
@@ -244,6 +259,71 @@ public static class ScheduleCompare
         }
 
         return count >= 4 && compared >= 180 ? (int)Math.Round(100 * same / compared) : null;
+    }
+
+    /// <summary>
+    /// The share of our programmes, 0 to 100 by running time, that the other channel shows at the same time. For two
+    /// channels of one service, where a second copy keeps the same timetable. Null when there is too little to compare:
+    /// fewer than 4 programmes or 3 hours, or fewer than 3 different programmes in common.
+    /// </summary>
+    public static int? PercentAtSameTimes(
+        IReadOnlyList<DedupeProgramme> ours, IReadOnlyList<DedupeProgramme> theirs, string ourName, string theirName, DateTimeOffset now)
+    {
+        if (ours.Count == 0 || theirs.Count == 0)
+        {
+            return null;
+        }
+
+        var from = new[] { now - Back, ours.Min(p => p.Start), theirs.Min(p => p.Start) }.Max();
+        var to = new[] { now + Ahead, ours.Max(p => p.Stop), theirs.Max(p => p.Stop) }.Min();
+        var names = new HashSet<string>(StringComparer.Ordinal) { Key(ourName), Key(theirName), LooseKey(ourName), LooseKey(theirName) };
+        var shared = new HashSet<(string Title, string SubTitle, int? Season, int? Episode)>();
+        double same = 0, compared = 0;
+        var count = 0;
+        foreach (var p in ours)
+        {
+            var start = p.Start > from ? p.Start : from;
+            var stop = p.Stop < to ? p.Stop : to;
+            if (stop <= start)
+            {
+                continue;
+            }
+
+            var verdict = Verdict.Different;
+            foreach (var q in theirs.Where(q => (q.Start - p.Start).Duration() <= StartsApart))
+            {
+                // At the same time, the same "Episode 5" of the same show is the same programme, also without the series.
+                var v = Key(p.Title).Length > 0 && Key(p.Title) == Key(q.Title) && Key(p.SubTitle).Length > 0 && Key(p.SubTitle) == Key(q.SubTitle)
+                        && (p.Season ?? q.Season) == (q.Season ?? p.Season) && (p.Episode ?? q.Episode) == (q.Episode ?? p.Episode)
+                    ? Verdict.Same
+                    : Compare(p, q, names);
+                if (v != Verdict.Different)
+                {
+                    verdict = v;
+                }
+
+                if (v == Verdict.Same)
+                {
+                    break;
+                }
+            }
+
+            if (verdict == Verdict.Unknown)
+            {
+                continue;
+            }
+
+            var minutes = (stop - start).TotalMinutes;
+            compared += minutes;
+            count++;
+            if (verdict == Verdict.Same)
+            {
+                same += minutes;
+                shared.Add((Key(p.Title), Key(p.SubTitle), p.Season, p.Episode));
+            }
+        }
+
+        return count >= 4 && compared >= 180 && shared.Count >= 3 ? (int)Math.Floor(100 * same / compared) : null;
     }
 
     private static Verdict Compare(DedupeProgramme p, DedupeProgramme q, HashSet<string> channelNames)
@@ -718,7 +798,78 @@ public sealed class ChannelDedupe
             }
         }
 
+        if (compare && settings.OwnCopies)
+        {
+            await SkipOwnCopiesAsync(mine, settings, keep, ownSchedule!, result, ct).ConfigureAwait(false);
+        }
+
         return result;
+    }
+
+    /// <summary>Leaves out channels that are another of this plugin's own channels under a second name.</summary>
+    private async Task SkipOwnCopiesAsync(
+        IReadOnlyList<DedupeChannel> mine,
+        DedupeSettings settings,
+        HashSet<string> keep,
+        Func<DedupeChannel, CancellationToken, Task<IReadOnlyList<DedupeProgramme>>> ownSchedule,
+        DedupeResult result,
+        CancellationToken ct)
+    {
+        bool AlwaysKept(DedupeChannel c) =>
+            keep.Contains(Compact(Clean(c.Name, settings.LooseMatching))) || keep.Contains(c.Key.ToLowerInvariant());
+
+        // A channel that is already out, or hidden because it fails, must not be the reason another one goes.
+        var gone = result.Skipped.Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
+        var left = mine.Where(c => c.Published && !gone.Contains(c.Key))
+            .Select(c => (Channel: c, Words: new NameWords(c.Name), Always: AlwaysKept(c)))
+            .OrderBy(c => c.Always ? 0 : 1).ThenBy(c => c.Channel.Working switch { true => 0, null => 1, false => 2 })
+            .ToList();
+        var schedules = new Dictionary<string, IReadOnlyList<DedupeProgramme>>(StringComparer.Ordinal);
+        async Task<IReadOnlyList<DedupeProgramme>> ScheduleOf(DedupeChannel c) =>
+            schedules.TryGetValue(c.Key, out var known) ? known : schedules[c.Key] = await OwnScheduleAsync(c, ownSchedule, ct).ConfigureAwait(false);
+
+        var staying = new List<(DedupeChannel Channel, NameWords Words)>();
+        foreach (var (ch, words, always) in left)
+        {
+            DedupeSkip? decision = null;
+            if (!always)
+            {
+                foreach (var (other, otherWords) in staying)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if ((settings.RequireWorkingCopy && other.Working == false) || !words.MayBeSameChannelAs(otherWords, _selfName))
+                    {
+                        continue;
+                    }
+
+                    var match = ScheduleCompare.PercentAtSameTimes(
+                        await ScheduleOf(ch).ConfigureAwait(false), await ScheduleOf(other).ConfigureAwait(false), ch.Name, other.Name, DateTimeOffset.UtcNow);
+                    if (match >= ScheduleCompare.SameChannel)
+                    {
+                        decision = new DedupeSkip
+                        {
+                            Key = ch.Key,
+                            Name = ch.Name,
+                            MatchedBy = "same schedule",
+                            OtherName = other.Name,
+                            OtherSource = _selfName,
+                            OtherCheckedBy = other.Working == true ? "its plugin's check" : "not checked",
+                            Reason = $"{_selfName} lists this channel twice: \"{other.Name}\" shows the same programmes at the same times ({match}% match)"
+                        };
+                        break;
+                    }
+                }
+            }
+
+            if (decision == null)
+            {
+                staying.Add((ch, words));
+                continue;
+            }
+
+            result.Skipped.Add(decision);
+            result.Kept.RemoveAll(k => k.Key == ch.Key);
+        }
     }
 
     private async Task<IReadOnlyList<DedupeProgramme>> OwnScheduleAsync(
@@ -1004,11 +1155,14 @@ public sealed class ChannelDedupe
             "scotland", "wales", "cymru", "northern", "ireland", "ni", "north", "south", "east", "west", "midlands", "london", "yorkshire",
             "alba", "deutsch", "deutschland", "espanol", "espana", "francais", "france", "italiano", "italia", "portuguese", "portugues",
             "brasil", "brazil", "latino", "latina", "latin", "arabic", "english", "polski", "nederlands", "canada", "australia", "africa", "asia", "europe",
-            "one", "two", "three", "four", "five"
+            "spanish", "french", "german", "italian", "one", "two", "three", "four", "five"
         };
+
+        private static readonly HashSet<string> Numbers = new(StringComparer.Ordinal) { "one", "two", "three", "four", "five" };
 
         private readonly HashSet<string> _all;
         private readonly HashSet<string> _main;
+        private readonly HashSet<string> _regions;
         private readonly string _compact;
 
         public NameWords(string name)
@@ -1017,9 +1171,21 @@ public sealed class ChannelDedupe
             var main = Clean(name, true);
             _main = main.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
             _compact = Compact(main);
+            // Clean drops what is in brackets, but "Action (Español)" is not a second "Action".
+            _regions = Clean(Regex.Replace(name, @"[()\[\]]", " "), false).Split(' ')
+                .Where(w => Versions.Contains(w) && !Numbers.Contains(w)).ToHashSet(StringComparer.Ordinal);
         }
 
         public bool SameButFiller(NameWords other) => _compact.Length > 0 && _compact == other._compact;
+
+        /// <summary>
+        /// For two channels of one service: whether their schedules are worth comparing. They share a word other than the
+        /// service's own name, and aren't versions for different regions or languages. Numbers may differ.
+        /// </summary>
+        public bool MayBeSameChannelAs(NameWords other, string service) =>
+            _regions.SetEquals(other._regions)
+            && (SameButFiller(other)
+                || _main.Intersect(other._main).Any(w => w.Length >= 3 && !w.All(char.IsDigit) && !w.Equals(service, StringComparison.OrdinalIgnoreCase)));
 
         /// <summary>Only filler words differ, or every main word of one name is in the other.</summary>
         public bool IsSimilarTo(NameWords other)
