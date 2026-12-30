@@ -28,8 +28,11 @@ namespace Jellyfin.Plugin.Shared.Streaming;
 /// for each channel (cache/mediainfo, for 30 days), but without that file it first waits three seconds, whatever the
 /// stream, and then examines it. It looks for the file only once the plugin has sent the stream's first bytes. So when there
 /// is none, those bytes are held back for a moment, examined with Jellyfin's own prober, and the file is written: the
-/// same details from the same stream, without the wait. A file that is there is never touched, and when anything goes
-/// wrong here Jellyfin does it all itself, as before.
+/// same details from the same stream, without the wait. When anything goes wrong here Jellyfin does it all itself, as before.
+/// <para>
+/// Jellyfin keeps whatever it finds. If the stream was broken just then, that is a picture without a size, and the channel
+/// doesn't start for 30 days, even when the stream is fine again. Such a file is removed; any other is never touched.
+/// </para>
 /// </remarks>
 public sealed class FirstOpen
 {
@@ -83,7 +86,7 @@ public sealed class FirstOpen
     public ChannelOpening BeginAhead(string playlistPath, Func<string, string> address, string label) =>
         new(this, Task.Run(() => FindMissingAsync(playlistPath, tuner => [address(tuner[..tuner.IndexOf(playlistPath, StringComparison.OrdinalIgnoreCase)])], label)), label, true);
 
-    /// <summary>The file Jellyfin will look for, or null when it is there already or can't be worked out.</summary>
+    /// <summary>The file Jellyfin will look for, or null when a good one is there already or it can't be worked out.</summary>
     private async Task<string?> FindMissingAsync(string playlistPath, Func<string, IReadOnlyList<string>> addresses, string label)
     {
         try
@@ -115,7 +118,19 @@ public sealed class FirstOpen
                 }
 
                 var file = Path.Join(_paths.CachePath, "mediainfo", Md5(token) + ".json");
-                return File.Exists(file) ? null : file;
+                if (!File.Exists(file))
+                {
+                    return file;
+                }
+
+                if (!await LacksPictureSizeAsync(file).ConfigureAwait(false))
+                {
+                    return null;
+                }
+
+                _logger.LogInformation("Jellyfin's saved details of {Channel} have no picture size, so it can't start; examining it again", label);
+                File.Delete(file);
+                return file;
             }
 
             _logger.LogDebug("No Live TV channel found for {Channel}; Jellyfin examines the stream itself", label);
@@ -126,6 +141,21 @@ public sealed class FirstOpen
         }
 
         return null;
+    }
+
+    /// <summary>Whether saved details have a picture whose size wasn't found. Without any picture it may be a radio station.</summary>
+    private static async Task<bool> LacksPictureSizeAsync(string file)
+    {
+        try
+        {
+            await using var stream = File.OpenRead(file);
+            var info = await JsonSerializer.DeserializeAsync<MediaInfo>(stream, JsonDefaults.Options).ConfigureAwait(false);
+            return info?.MediaStreams?.FirstOrDefault(s => s.Type == MediaStreamType.Video) is { } video && video is not { Width: > 0, Height: > 0 };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
     }
 
     private static string Md5(string text) => text.GetMD5().ToString("N", CultureInfo.InvariantCulture);
