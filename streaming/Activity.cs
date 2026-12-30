@@ -27,10 +27,19 @@ public static class Activity
 
     private static readonly LinkedList<ActivityEntry> Entries = new();
     private static readonly object Lock = new();
+    private static readonly AsyncLocal<bool> Muted = new();
     private static long _nextId = 1;
+
+    /// <summary>Leaves out what the caller, and everything it starts, adds from here on: work in bulk would fill the log.</summary>
+    public static void Mute() => Muted.Value = true;
 
     public static void Add(ActivityKind kind, string message, string? channel = null)
     {
+        if (Muted.Value)
+        {
+            return;
+        }
+
         lock (Lock)
         {
             Entries.AddLast(new ActivityEntry(_nextId++, DateTime.UtcNow, kind, channel ?? string.Empty, message));

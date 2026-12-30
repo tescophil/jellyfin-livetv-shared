@@ -94,6 +94,9 @@ public static class ActiveStreams
 
     internal static void Remove(long id) => Streams.TryRemove(id, out _);
 
+    /// <summary>Whether any stream is running.</summary>
+    public static bool Any => !Streams.IsEmpty;
+
     /// <summary>The running streams, oldest first.</summary>
     public static IReadOnlyList<ActiveStream> List() => Streams.Values.OrderBy(s => s.Started).ToList();
 }

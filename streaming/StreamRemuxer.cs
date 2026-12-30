@@ -229,6 +229,59 @@ public class StreamRemuxer
         Activity.Add(ActivityKind.Stream, "Stream stopped", label);
     }
 
+    /// <summary>
+    /// Opens a channel just long enough to save its details for Jellyfin, when it doesn't have them yet, the same way as when
+    /// somebody opens it. For the stream checks, which have the channel open already.
+    /// </summary>
+    /// <param name="url">The stream's address, from a session that is still good.</param>
+    /// <param name="label">The channel's name, for the log.</param>
+    /// <param name="opening">From <see cref="FirstOpen.BeginAhead"/>.</param>
+    /// <param name="ct">Stops it.</param>
+    /// <returns>True when they were saved, false when that failed, null when Jellyfin has them or doesn't know the channel.</returns>
+    public async Task<bool?> SaveDetailsAsync(string url, string label, ChannelOpening opening, CancellationToken ct)
+    {
+        if (!Available || _source.CaptureStreams() || !await opening.WantedAsync().ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var saved = false;
+        opening.Report = (_, _) => saved = true;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        stop.CancelAfter(TimeSpan.FromSeconds(45));
+        using var end = new EndAtFirstWrite(stop);
+        var opened = false;
+        Activity.Mute();
+        await CopyToAsync(
+            (_, _) =>
+            {
+                // Once is enough: what fails now can be tried again at the next check.
+                if (opened)
+                {
+                    stop.Cancel();
+                }
+
+                opened = true;
+                return Task.FromResult(url);
+            },
+            end,
+            label,
+            stop.Token,
+            opening: opening).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return saved;
+    }
+
+    /// <summary>The first data arrives when the details have been dealt with, and nothing more is needed.</summary>
+    private sealed class EndAtFirstWrite(CancellationTokenSource stop) : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            stop.Cancel();
+            return ValueTask.CompletedTask;
+        }
+    }
+
     /// <summary>Runs one ffmpeg. Returns the seconds of media it sent, its exit code and any error lines.</summary>
     private async Task<(double Sent, int ExitCode, string Errors)> RunOnceAsync(
         string url, double offset, VideoPlan video, KeepAliveOutput output, string label, ActiveStream? active, LiveSubtitles live, ChannelOpening? opening, CancellationToken ct)
