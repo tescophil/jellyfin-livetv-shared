@@ -86,6 +86,8 @@ public class StreamRemuxer
     /// </summary>
     public static TimeSpan SourceWaitTimeout { get; set; } = TimeSpan.FromSeconds(45);
 
+    private const string Stalled = "stalled (no data)";
+
     public bool Available => !string.IsNullOrWhiteSpace(_encoder.EncoderPath);
 
     /// <summary>The ffmpeg arguments, kept separate so they can be read and tested on their own.</summary>
@@ -180,6 +182,13 @@ public class StreamRemuxer
                 exitCode,
                 errors.Length == 0 ? string.Empty : ": " + _source.Sanitize(errors.Length > 600 ? errors[^600..] : errors));
             Activity.Add(ActivityKind.Warning, FormattableString.Invariant($"ffmpeg stopped after {sent:0.0}s (exit {exitCode}); restarting on a fresh session"), label);
+            if (errors.Length > 0 && errors != Stalled)
+            {
+                // What ffmpeg said last, so the plugin's own log is enough to see why.
+                var said = _source.Sanitize(errors.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1].Trim());
+                Activity.Add(ActivityKind.Warning, "What ffmpeg said last: " + (said.Length > 300 ? said[..300] : said), label);
+            }
+
 
             // The next ffmpeg's first frame lands one frame after this one's last.
             offset += sent + (1 / 30.0);
@@ -435,17 +444,10 @@ public class StreamRemuxer
         await follow.ConfigureAwait(false);
         await watchdog.ConfigureAwait(false);
         await stderr.ConfigureAwait(false);
-        if (Volatile.Read(ref stalled))
-        {
-            lock (errors)
-            {
-                errors.AppendLine("stalled (no data)");
-            }
-        }
         string text;
         lock (errors)
         {
-            text = errors.ToString().Trim();
+            text = ((Volatile.Read(ref stalled) ? Stalled + "\n" : string.Empty) + errors).Trim();
         }
 
         return (tracker.Duration, proc.ExitCode, text);
