@@ -403,12 +403,15 @@ public sealed class TsRemapper
             Retime(packet, newPid == VideoPid ? _videoClock : _audioClock);
             packet[1] = (byte)((packet[1] & 0xE0) | (newPid >> 8));
             packet[2] = (byte)(newPid & 0xFF);
+            ref var cc = ref newPid == VideoPid ? ref _ccVideo : ref _ccAudio;
             if ((packet[3] & 0x10) != 0)
             {
-                ref var cc = ref newPid == VideoPid ? ref _ccVideo : ref _ccAudio;
                 cc = (byte)((cc + 1) & 0x0F);
-                packet[3] = (byte)((packet[3] & 0xF0) | cc);
             }
+
+            // A packet with only a clock reference repeats the counter of the one before. With any other number ffmpeg takes
+            // packets for lost and throws the frame away.
+            packet[3] = (byte)((packet[3] & 0xF0) | cc);
 
             output.Write(packet);
         }
