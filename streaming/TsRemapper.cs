@@ -108,8 +108,8 @@ public sealed class TsRemapper
     /// and sound) used only for its sound, because <paramref name="video"/> has none: its picture is ignored.</param>
     public void Process(ReadOnlySpan<byte> video, ReadOnlySpan<byte> audio, Stream output, bool audioOnly = false)
     {
-        video = FromSync(video);
-        audio = FromSync(audio);
+        video = JoinSplitHeaders(FromSync(video));
+        audio = JoinSplitHeaders(FromSync(audio));
         AnchorIfJoin(video, audio, audioOnly);
         _audioPackets = 0;
         ProcessPackets(video, output, false);
@@ -134,6 +134,102 @@ public sealed class TsRemapper
         return start < 0 ? ReadOnlySpan<byte>.Empty : input[start..];
     }
 
+    /// <summary>The longest frame header that matters here: 9 bytes, then a PTS and a DTS of 5 bytes each.</summary>
+    private const int HeaderLength = 19;
+
+    /// <summary>
+    /// Some channels start a frame at the very end of a packet, so that its header, with the timestamps, carries on in the
+    /// next one. Everything here reads a header from one packet, so the missing bytes are moved up into the first, in
+    /// place of its filler. A timestamp that went through uncorrected would have ffmpeg make up hours of silence.
+    /// </summary>
+    private static ReadOnlySpan<byte> JoinSplitHeaders(ReadOnlySpan<byte> input)
+    {
+        byte[]? copy = null;
+        for (var at = 0; at + PacketSize <= input.Length && input[at] == 0x47; at += PacketSize)
+        {
+            var first = (copy ?? input).Slice(at, PacketSize);
+            var from = PayloadAt(first);
+            var have = PacketSize - from;
+            if ((first[1] & 0x40) == 0 || have is <= 0 or >= HeaderLength || !MayStartFrame(first[from..]))
+            {
+                continue;
+            }
+
+            // Only as much as the header needs, when enough of it is there to tell.
+            var need = have >= 9 ? 9 + ((first[from + 7] & 0xC0) switch { 0xC0 => 10, 0x80 => 5, _ => 0 }) : HeaderLength;
+            var next = at + PacketSize;
+            while (next + PacketSize <= input.Length && input[next] == 0x47 && (Pid(input[next..]) != Pid(first) || (input[next + 3] & 0x10) == 0))
+            {
+                next += PacketSize;
+            }
+
+            if (have >= need || next + PacketSize > input.Length || input[next] != 0x47 || (input[next + 1] & 0x40) != 0)
+            {
+                continue;
+            }
+
+            copy ??= input.ToArray();
+            var a = copy.AsSpan(at, PacketSize);
+            var b = copy.AsSpan(next, PacketSize);
+            var bFrom = PayloadAt(b);
+            var move = Math.Min(need - have, PacketSize - bFrom);
+            if (move <= 0)
+            {
+                continue;
+            }
+
+            var header = new byte[have + move];
+            a[from..].CopyTo(header);
+            b.Slice(bFrom, move).CopyTo(header.AsSpan(have));
+
+            // The first packet's extra field keeps its flags and clock reference; the rest of it is filler.
+            var keep = (a[3] & 0x20) != 0 && a[4] > 0 ? (a[5] & 0x10) != 0 && a[4] >= 7 ? 7 : 1 : 0;
+            if (keep > 0)
+            {
+                a[5] &= (byte)(keep == 7 ? 0xF0 : 0xE0);
+            }
+
+            SetPayload(a, keep, header);
+            SetPayload(b, (b[3] & 0x20) != 0 && b[4] > 0 ? b[4] : 0, b[(bFrom + move)..].ToArray());
+        }
+
+        return copy ?? input;
+
+        static int Pid(ReadOnlySpan<byte> p) => ((p[1] & 0x1F) << 8) | p[2];
+
+        static int PayloadAt(ReadOnlySpan<byte> p) => (p[3] & 0x10) == 0 ? PacketSize : (p[3] & 0x20) != 0 ? Math.Min(PacketSize, 5 + p[4]) : 4;
+
+        static bool MayStartFrame(ReadOnlySpan<byte> p) => p[0] == 0 && (p.Length < 2 || p[1] == 0) && (p.Length < 3 || p[2] == 1);
+
+        // Puts the payload at the end of the packet, after the first bytes of its extra field and filler.
+        static void SetPayload(Span<byte> p, int keep, ReadOnlySpan<byte> payload)
+        {
+            var field = PacketSize - 5 - payload.Length;
+            p[3] |= 0x30;
+            p[4] = (byte)field;
+            if (keep == 0 && field > 0)
+            {
+                p[5] = 0;
+                keep = 1;
+            }
+
+            p[(5 + Math.Min(keep, field))..(5 + field)].Fill(0xFF);
+            payload.CopyTo(p[(5 + field)..]);
+        }
+    }
+
+    /// <summary>
+    /// True when a frame starts here whose timestamps can't be read, and so can't be corrected either: its header goes on in
+    /// a packet that is missing.
+    /// </summary>
+    private static bool HeaderCutOff(byte[] p)
+    {
+        var from = (p[3] & 0x20) != 0 ? 5 + p[4] : 4;
+        var have = PacketSize - from;
+        return (p[1] & 0x40) != 0 && (p[3] & 0x10) != 0 && have > 0 && p[from] == 0
+               && (have < 9 || have < 9 + ((p[from + 7] & 0xC0) switch { 0xC0 => 10, 0x80 => 5, _ => 0 }));
+    }
+
     /// <summary>
     /// True when the segment really carries sound: its programme table lists a sound track and that track has at
     /// least one timestamped packet. Some ads come with picture only, either with no sound track at all (the
@@ -143,7 +239,7 @@ public sealed class TsRemapper
     {
         var probe = new TsRemapper();
         var packet = new byte[PacketSize];
-        segment = FromSync(segment);
+        segment = JoinSplitHeaders(FromSync(segment));
         var tableRead = false;
         for (var at = 0; at + PacketSize <= segment.Length; at += PacketSize)
         {
@@ -184,7 +280,7 @@ public sealed class TsRemapper
     {
         var probe = new TsRemapper();
         var packet = new byte[PacketSize];
-        segment = FromSync(segment);
+        segment = JoinSplitHeaders(FromSync(segment));
         long? v0 = null;
         var seen = 0;
         for (var at = 0; at + PacketSize <= segment.Length && seen < 8; at += PacketSize)
@@ -263,6 +359,11 @@ public sealed class TsRemapper
                 _audioPackets++;
             }
             else
+            {
+                continue;
+            }
+
+            if (HeaderCutOff(packet))
             {
                 continue;
             }
