@@ -138,8 +138,10 @@ public class StreamRemuxer
     /// </summary>
     /// <param name="getUrl">Returns a stream URL; the argument is true when a brand-new session is wanted.</param>
     /// <param name="wordsSeen">Told once, when the channel's first subtitle arrives.</param>
+    /// <param name="opening">Gets the start of the stream when Jellyfin doesn't know the channel yet: see <see cref="FirstOpen"/>.</param>
     public async Task CopyToAsync(
-        Func<bool, CancellationToken, Task<string>> getUrl, Stream output, string label, CancellationToken ct, ActiveStream? active = null, Action? wordsSeen = null)
+        Func<bool, CancellationToken, Task<string>> getUrl, Stream output, string label, CancellationToken ct, ActiveStream? active = null, Action? wordsSeen = null,
+        FirstOpen.Opening? opening = null)
     {
         using var live = new LiveSubtitles(_source.Name, wordsSeen);
         var offset = 0.0;
@@ -169,7 +171,7 @@ public class StreamRemuxer
             }
 
             var runStarted = Environment.TickCount64;
-            var (sent, exitCode, errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, live, ct).ConfigureAwait(false);
+            var (sent, exitCode, errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, live, attempt == 0 ? opening : null, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested)
             {
                 break;
@@ -229,7 +231,7 @@ public class StreamRemuxer
 
     /// <summary>Runs one ffmpeg. Returns the seconds of media it sent, its exit code and any error lines.</summary>
     private async Task<(double Sent, int ExitCode, string Errors)> RunOnceAsync(
-        string url, double offset, VideoPlan video, KeepAliveOutput output, string label, ActiveStream? active, LiveSubtitles live, CancellationToken ct)
+        string url, double offset, VideoPlan video, KeepAliveOutput output, string label, ActiveStream? active, LiveSubtitles live, FirstOpen.Opening? opening, CancellationToken ct)
     {
         output.NewSource();
         var psi = new ProcessStartInfo
@@ -402,18 +404,79 @@ public class StreamRemuxer
             }
         });
 
+        void Took(ReadOnlySpan<byte> data)
+        {
+            Interlocked.Exchange(ref lastData, Environment.TickCount64);
+            Volatile.Write(ref gotData, true);
+            tracker.Feed(data);
+            Volatile.Write(ref firstSent, tracker.FirstSeconds ?? double.NaN);
+            live.SetEdge(tracker.LastSeconds ?? 0);
+        }
+
+        // The first time a channel is opened: holds its first seconds back until they have been examined. They come out of
+        // ffmpeg all at once, so when no more follows for a moment, what there is has to do.
+        async Task SendStartAsync(Stream stdout, byte[] buffer)
+        {
+            var read = await stdout.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return;
+            }
+
+            Took(buffer.AsSpan(0, read));
+            if (!await opening.WantedAsync().ConfigureAwait(false))
+            {
+                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                return;
+            }
+
+            using var start = new MemoryStream();
+            start.Write(buffer, 0, read);
+            Task<int>? next = null;
+            while (tracker.Duration < FirstOpen.Sample.TotalSeconds && start.Length < 16 * 1024 * 1024)
+            {
+                next = stdout.ReadAsync(buffer, ct).AsTask();
+                if (await Task.WhenAny(next, Task.Delay(500, ct)).ConfigureAwait(false) != next)
+                {
+                    break;
+                }
+
+                read = await next.ConfigureAwait(false);
+                next = null;
+                if (read == 0)
+                {
+                    break;
+                }
+
+                Took(buffer.AsSpan(0, read));
+                start.Write(buffer, 0, read);
+            }
+
+            var held = start.GetBuffer().AsMemory(0, (int)start.Length);
+            await opening.SaveAsync(held[..(held.Length - (held.Length % 188))], ct).ConfigureAwait(false);
+            await output.WriteAsync(held, ct).ConfigureAwait(false);
+
+            // A read that was still waiting has the next piece.
+            if (next != null && (read = await next.ConfigureAwait(false)) > 0)
+            {
+                Took(buffer.AsSpan(0, read));
+                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            }
+        }
+
         try
         {
             var buffer = new byte[188 * 512];
             var stdout = proc.StandardOutput.BaseStream;
             int read;
+            if (opening != null)
+            {
+                await SendStartAsync(stdout, buffer).ConfigureAwait(false);
+            }
+
             while ((read = await stdout.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
             {
-                Interlocked.Exchange(ref lastData, Environment.TickCount64);
-                Volatile.Write(ref gotData, true);
-                tracker.Feed(buffer.AsSpan(0, read));
-                Volatile.Write(ref firstSent, tracker.FirstSeconds ?? double.NaN);
-                live.SetEdge(tracker.LastSeconds ?? 0);
+                Took(buffer.AsSpan(0, read));
                 await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             }
         }
