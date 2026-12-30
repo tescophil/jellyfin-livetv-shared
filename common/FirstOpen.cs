@@ -70,10 +70,21 @@ public sealed class FirstOpen
     /// <param name="label">The channel's name, for the log.</param>
     /// <returns>What to send the start of the stream with: see <see cref="ChannelOpening.SendStartAsync"/>.</returns>
     public ChannelOpening Begin(string playlistPath, IReadOnlyList<string> addresses, string label) =>
-        new(this, Task.Run(() => FindMissingAsync(playlistPath, addresses, label)), label);
+        new(this, Task.Run(() => FindMissingAsync(playlistPath, _ => addresses, label)), label, false);
+
+    /// <summary>
+    /// The same for a channel nobody is opening, so that its first time is fast as well. What is saved this way is given an
+    /// age of up to two weeks: Jellyfin clears it out after 30 days, and this keeps that from happening to all in one night.
+    /// </summary>
+    /// <param name="playlistPath">Part of the address of the plugin's tuner, such as /PlutoTV/playlist.m3u.</param>
+    /// <param name="address">The channel's stream address in the playlist, given the address Jellyfin has for this server.</param>
+    /// <param name="label">The channel's name, for the log.</param>
+    /// <returns>What to give to the plugin's stream.</returns>
+    public ChannelOpening BeginAhead(string playlistPath, Func<string, string> address, string label) =>
+        new(this, Task.Run(() => FindMissingAsync(playlistPath, tuner => [address(tuner[..tuner.IndexOf(playlistPath, StringComparison.OrdinalIgnoreCase)])], label)), label, true);
 
     /// <summary>The file Jellyfin will look for, or null when it is there already or can't be worked out.</summary>
-    private async Task<string?> FindMissingAsync(string playlistPath, IReadOnlyList<string> addresses, string label)
+    private async Task<string?> FindMissingAsync(string playlistPath, Func<string, IReadOnlyList<string>> addresses, string label)
     {
         try
         {
@@ -81,7 +92,7 @@ public sealed class FirstOpen
             var options = (LiveTvOptions)_config.GetConfiguration("livetv");
             var ids = (options.TunerHosts ?? [])
                 .Where(t => (t.Url ?? string.Empty).Contains(playlistPath, StringComparison.OrdinalIgnoreCase))
-                .SelectMany(t => addresses.Distinct(StringComparer.Ordinal).Select(a => "m3u_" + Md5(t.Url) + Md5(a)));
+                .SelectMany(t => addresses(t.Url).Distinct(StringComparer.Ordinal).Select(a => "m3u_" + Md5(t.Url) + Md5(a)));
             foreach (var id in ids)
             {
                 var found = _library.GetItemList(new InternalItemsQuery
@@ -119,7 +130,7 @@ public sealed class FirstOpen
 
     private static string Md5(string text) => text.GetMD5().ToString("N", CultureInfo.InvariantCulture);
 
-    internal async Task SaveAsync(string file, ReadOnlyMemory<byte> start, string label, Action<string, string>? report, CancellationToken ct)
+    internal async Task SaveAsync(string file, ReadOnlyMemory<byte> start, string label, Action<string, string>? report, bool ahead, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
         var sample = file + "." + Guid.NewGuid().ToString("N") + ".ts";
@@ -155,8 +166,14 @@ public sealed class FirstOpen
                 await JsonSerializer.SerializeAsync(stream, info, JsonDefaults.Options, ct).ConfigureAwait(false);
             }
 
+            if (ahead)
+            {
+                File.SetLastWriteTimeUtc(made, DateTime.UtcNow.AddHours(-(Convert.ToInt32(Path.GetFileName(file)[..4], 16) % (14 * 24))));
+            }
+
             File.Move(made, file, false);
-            _logger.LogInformation(
+            _logger.Log(
+                ahead ? LogLevel.Debug : LogLevel.Information,
                 "First time {Channel} is opened: saved its details for Jellyfin in {Seconds:0.0}s, which saves its three-second wait", label, clock.Elapsed.TotalSeconds);
             report?.Invoke(
                 FormattableString.Invariant($"First time open: {video.Codec} {video.Width}x{video.Height} found in {clock.Elapsed.TotalSeconds:0.0}s, so Jellyfin skips its 3-second wait"),
@@ -191,12 +208,14 @@ public sealed class ChannelOpening
     private readonly FirstOpen _owner;
     private readonly Task<string?> _missing;
     private readonly string _label;
+    private readonly bool _ahead;
 
-    internal ChannelOpening(FirstOpen owner, Task<string?> missing, string label)
+    internal ChannelOpening(FirstOpen owner, Task<string?> missing, string label, bool ahead)
     {
         _owner = owner;
         _missing = missing;
         _label = label;
+        _ahead = ahead;
     }
 
     /// <summary>Gets or sets what is called with a message and the channel's name, for the plugin's own activity log.</summary>
@@ -271,11 +290,11 @@ public sealed class ChannelOpening
 
     /// <summary>Whether Jellyfin lacks the channel's details. Hardly ever waits: the stream takes longer to open.</summary>
     /// <returns>True when the start of the stream is wanted.</returns>
-    private async Task<bool> WantedAsync()
+    internal async Task<bool> WantedAsync()
     {
         try
         {
-            return await _missing.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false) != null;
+            return await _missing.WaitAsync(TimeSpan.FromSeconds(_ahead ? 30 : 1)).ConfigureAwait(false) != null;
         }
         catch (TimeoutException)
         {
@@ -290,10 +309,10 @@ public sealed class ChannelOpening
     private async Task SaveAsync(ReadOnlyMemory<byte> start, CancellationToken ct)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(FirstOpen.Limit);
+        limit.CancelAfter(_ahead ? TimeSpan.FromSeconds(20) : FirstOpen.Limit);
         try
         {
-            await _owner.SaveAsync((await _missing.ConfigureAwait(false))!, start, _label, Report, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+            await _owner.SaveAsync((await _missing.ConfigureAwait(false))!, start, _label, Report, _ahead, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
