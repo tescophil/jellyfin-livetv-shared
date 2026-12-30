@@ -11,7 +11,7 @@ Code shared by four Jellyfin plugins: [BBC TV](https://github.com/tescophil/jell
 
 | File | What it does |
 |---|---|
-| `ChannelDedupe.cs` | Leaves a channel out when a higher-priority tuner already has a working copy |
+| `ChannelDedupe.cs` | Leaves a channel out when a higher-priority tuner already has a working copy, or the plugin itself lists it twice |
 | `CopyOnRetry.cs` | Has Jellyfin copy the video again, not re-encode it, when a browser retries a channel |
 | `CpuUse.cs` | CPU figures for the machine, Jellyfin and each stream |
 | `LogoCanvas.cs` | Puts channel logos on evenly sized cards |
