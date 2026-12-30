@@ -42,6 +42,7 @@ doesn't import it: its streams need no repairs.
 | `HealthChecker.cs` | Checks whether a channel really plays: its playlists, its newest segment and, if wanted, a few decoded frames |
 | `RequestPacer.cs` | Spreads out bulk requests, slows the checks while someone watches, and stops for a minute after "too many requests" |
 | `SubtitleFollower.cs`, `WebVtt.cs` | Follow a channel's WebVTT track beside the picture and time it on the clock of the stream sent to Jellyfin |
+| `FirstOpen.cs` | Saves a channel's details for Jellyfin the first time it is opened, so Jellyfin skips its three-second wait |
 | `KeepAliveOutput.cs` | Keeps Jellyfin's stream open while the service is slow |
 | `ActiveStreams.cs`, `StreamStats.cs`, `Activity.cs` | What the settings page shows: streams running, counts and the log |
 

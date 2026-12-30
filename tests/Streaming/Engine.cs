@@ -44,7 +44,7 @@ internal static class Engine
         new HealthChecker(web, Fake<IMediaEncoder>(m => m.Name == "get_EncoderPath" ? FfmpegFactAttribute.Path : null), Source, NullLogger<HealthChecker>.Instance)
             .CheckAsync(url, finishedFails, decode, CancellationToken.None, trace, subtitles);
 
-    private static T Fake<T>(Func<MethodInfo, object?> answer)
+    internal static T Fake<T>(Func<MethodInfo, object?> answer)
         where T : class
     {
         var proxy = DispatchProxy.Create<T, Proxy>();
@@ -56,6 +56,9 @@ internal static class Engine
     {
         public Task Run(Func<bool, CancellationToken, Task<string>> getUrl, Stream output, CancellationToken ct) =>
             Remuxer.CopyToAsync(getUrl, output, "Test", ct);
+
+        public Task Run(Func<bool, CancellationToken, Task<string>> getUrl, Stream output, FirstOpen.Opening opening, CancellationToken ct) =>
+            Remuxer.CopyToAsync(getUrl, output, "Test", ct, opening: opening);
     }
 
     public class Proxy : DispatchProxy
