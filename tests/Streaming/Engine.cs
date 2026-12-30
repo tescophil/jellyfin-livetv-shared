@@ -57,7 +57,7 @@ internal static class Engine
         public Task Run(Func<bool, CancellationToken, Task<string>> getUrl, Stream output, CancellationToken ct) =>
             Remuxer.CopyToAsync(getUrl, output, "Test", ct);
 
-        public Task Run(Func<bool, CancellationToken, Task<string>> getUrl, Stream output, FirstOpen.Opening opening, CancellationToken ct) =>
+        public Task Run(Func<bool, CancellationToken, Task<string>> getUrl, Stream output, ChannelOpening opening, CancellationToken ct) =>
             Remuxer.CopyToAsync(getUrl, output, "Test", ct, opening: opening);
     }
 
