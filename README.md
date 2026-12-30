@@ -13,6 +13,7 @@ Code shared by four Jellyfin plugins: [BBC TV](https://github.com/tescophil/jell
 |---|---|
 | `ChannelDedupe.cs` | Leaves a channel out when a higher-priority tuner already has a working copy, or the plugin itself lists it twice |
 | `CopyOnRetry.cs` | Has Jellyfin copy the video again, not re-encode it, when a browser retries a channel |
+| `FirstOpen.cs` | Saves a channel's details for Jellyfin the first time it is opened, so Jellyfin skips its three-second wait |
 | `CpuUse.cs` | CPU figures for the machine, Jellyfin and each stream |
 | `LogoCanvas.cs` | Puts channel logos on evenly sized cards |
 | `Subtitles.cs` | Finds and remembers which channels carry subtitles, in what form, and whether words were seen in them |
@@ -42,7 +43,6 @@ doesn't import it: its streams need no repairs.
 | `HealthChecker.cs` | Checks whether a channel really plays: its playlists, its newest segment and, if wanted, a few decoded frames |
 | `RequestPacer.cs` | Spreads out bulk requests, slows the checks while someone watches, and stops for a minute after "too many requests" |
 | `SubtitleFollower.cs`, `WebVtt.cs` | Follow a channel's WebVTT track beside the picture and time it on the clock of the stream sent to Jellyfin |
-| `FirstOpen.cs` | Saves a channel's details for Jellyfin the first time it is opened, so Jellyfin skips its three-second wait |
 | `KeepAliveOutput.cs` | Keeps Jellyfin's stream open while the service is slow |
 | `ActiveStreams.cs`, `StreamStats.cs`, `Activity.cs` | What the settings page shows: streams running, counts and the log |
 

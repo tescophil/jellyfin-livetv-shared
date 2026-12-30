@@ -1,3 +1,5 @@
+// FirstOpen.cs - shared by tescophil's Live TV plugins (BBC, Pluto TV, Plex TV, Samsung TV).
+
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
@@ -60,12 +62,14 @@ public sealed class FirstOpen
     /// <summary>The longest the stream is held back. Jellyfin's own way takes longer than this.</summary>
     public static TimeSpan Limit { get; } = TimeSpan.FromSeconds(2.5);
 
+    internal const int MostHeld = 16 * 1024 * 1024;
+
     /// <summary>Starts looking up whether Jellyfin has a channel's details, while the plugin opens the stream.</summary>
     /// <param name="playlistPath">Part of the address of the plugin's tuner, such as /PlutoTV/playlist.m3u.</param>
     /// <param name="addresses">The channel's stream address, as the playlist may have it.</param>
     /// <param name="label">The channel's name, for the log.</param>
-    /// <returns>What to give to <see cref="StreamRemuxer.CopyToAsync"/>.</returns>
-    public Opening Begin(string playlistPath, IReadOnlyList<string> addresses, string label) =>
+    /// <returns>What to send the start of the stream with: see <see cref="ChannelOpening.SendStartAsync"/>.</returns>
+    public ChannelOpening Begin(string playlistPath, IReadOnlyList<string> addresses, string label) =>
         new(this, Task.Run(() => FindMissingAsync(playlistPath, addresses, label)), label);
 
     /// <summary>The file Jellyfin will look for, or null when it is there already or can't be worked out.</summary>
@@ -80,19 +84,19 @@ public sealed class FirstOpen
                 .SelectMany(t => addresses.Distinct(StringComparer.Ordinal).Select(a => "m3u_" + Md5(t.Url) + Md5(a)));
             foreach (var id in ids)
             {
-                var channel = _library.GetItemList(new InternalItemsQuery
+                var found = _library.GetItemList(new InternalItemsQuery
                 {
                     IncludeItemTypes = [BaseItemKind.LiveTvChannel],
                     ExternalId = id,
                     DtoOptions = new DtoOptions(false) { EnableImages = false }
-                }).FirstOrDefault();
-                if (channel == null)
+                });
+                if (found.Count == 0)
                 {
                     continue;
                 }
 
                 // Jellyfin names the file after the token it opens the stream with.
-                var sources = await _sources.GetPlaybackMediaSources(channel, null!, false, false, CancellationToken.None).ConfigureAwait(false);
+                var sources = await _sources.GetPlaybackMediaSources(found[0], null!, false, false, CancellationToken.None).ConfigureAwait(false);
                 var token = sources.FirstOrDefault(s => !string.IsNullOrEmpty(s.OpenToken))?.OpenToken;
                 if (token == null)
                 {
@@ -115,7 +119,7 @@ public sealed class FirstOpen
 
     private static string Md5(string text) => text.GetMD5().ToString("N", CultureInfo.InvariantCulture);
 
-    private async Task SaveAsync(string file, ReadOnlyMemory<byte> start, string label, CancellationToken ct)
+    internal async Task SaveAsync(string file, ReadOnlyMemory<byte> start, string label, Action<string, string>? report, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
         var sample = file + "." + Guid.NewGuid().ToString("N") + ".ts";
@@ -154,8 +158,7 @@ public sealed class FirstOpen
             File.Move(made, file, false);
             _logger.LogInformation(
                 "First time {Channel} is opened: saved its details for Jellyfin in {Seconds:0.0}s, which saves its three-second wait", label, clock.Elapsed.TotalSeconds);
-            Activity.Add(
-                ActivityKind.Stream,
+            report?.Invoke(
                 FormattableString.Invariant($"First time open: {video.Codec} {video.Width}x{video.Height} found in {clock.Elapsed.TotalSeconds:0.0}s, so Jellyfin skips its 3-second wait"),
                 label);
         }
@@ -165,6 +168,9 @@ public sealed class FirstOpen
             Remove(made);
         }
     }
+
+    internal void NotSaved(string label, Exception ex) =>
+        _logger.LogInformation("Could not save the details of {Channel} for Jellyfin ({Error}); it examines the stream itself", label, ex.Message);
 
     private static void Remove(string file)
     {
@@ -177,51 +183,121 @@ public sealed class FirstOpen
             // Jellyfin clears out its cache folder by itself.
         }
     }
+}
 
-    /// <summary>One channel being opened.</summary>
-    public sealed class Opening
+/// <summary>One channel being opened.</summary>
+public sealed class ChannelOpening
+{
+    private readonly FirstOpen _owner;
+    private readonly Task<string?> _missing;
+    private readonly string _label;
+
+    internal ChannelOpening(FirstOpen owner, Task<string?> missing, string label)
     {
-        private readonly FirstOpen _owner;
-        private readonly Task<string?> _missing;
-        private readonly string _label;
+        _owner = owner;
+        _missing = missing;
+        _label = label;
+    }
 
-        internal Opening(FirstOpen owner, Task<string?> missing, string label)
+    /// <summary>Gets or sets what is called with a message and the channel's name, for the plugin's own activity log.</summary>
+    public Action<string, string>? Report { get; set; }
+
+    /// <summary>
+    /// Sends the start of a stream. When Jellyfin doesn't know the channel yet, its first seconds are held back until they
+    /// have been examined. They come all at once, so when no more follows for a moment, what there is has to do.
+    /// </summary>
+    /// <param name="source">What ffmpeg writes.</param>
+    /// <param name="buffer">What to read with.</param>
+    /// <param name="took">Told of everything read, as soon as it is.</param>
+    /// <param name="send">Sends on what was read.</param>
+    /// <param name="ct">Stops it when the viewer leaves.</param>
+    /// <returns>A task that ends when the rest of the stream can be copied as usual.</returns>
+    public async Task SendStartAsync(
+        Stream source, byte[] buffer, Action<ReadOnlyMemory<byte>> took, Func<ReadOnlyMemory<byte>, CancellationToken, Task> send, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(buffer);
+        ArgumentNullException.ThrowIfNull(took);
+        ArgumentNullException.ThrowIfNull(send);
+        var read = await source.ReadAsync(buffer, ct).ConfigureAwait(false);
+        if (read == 0)
         {
-            _owner = owner;
-            _missing = missing;
-            _label = label;
+            return;
         }
 
-        /// <summary>Whether Jellyfin lacks the channel's details. Hardly ever waits: the stream takes longer to open.</summary>
-        /// <returns>True when the start of the stream is wanted.</returns>
-        public async Task<bool> WantedAsync()
+        took(buffer.AsMemory(0, read));
+        if (!await WantedAsync().ConfigureAwait(false))
         {
-            try
-            {
-                return await _missing.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false) != null;
-            }
-            catch (TimeoutException)
-            {
-                return false;
-            }
+            await send(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            return;
         }
 
-        /// <summary>Saves the channel's details from the start of its stream. Never throws because of a problem with them.</summary>
-        /// <param name="start">The start of the stream, in whole packets.</param>
-        /// <param name="ct">Stops it when the viewer leaves.</param>
-        /// <returns>A task that ends when the stream may go on.</returns>
-        public async Task SaveAsync(ReadOnlyMemory<byte> start, CancellationToken ct)
+        var tracker = new TsPtsTracker();
+        tracker.Feed(buffer.AsSpan(0, read));
+        using var start = new MemoryStream();
+        await start.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+        Task<int>? next = null;
+        while (tracker.Duration < FirstOpen.Sample.TotalSeconds && start.Length < FirstOpen.MostHeld)
         {
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            limit.CancelAfter(Limit);
-            try
+            next = source.ReadAsync(buffer, ct).AsTask();
+            if (await Task.WhenAny(next, Task.Delay(500, ct)).ConfigureAwait(false) != next)
             {
-                await _owner.SaveAsync((await _missing.ConfigureAwait(false))!, start, _label, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+                break;
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
+
+            read = await next.ConfigureAwait(false);
+            next = null;
+            if (read == 0)
             {
-                _owner._logger.LogInformation("Could not save the details of {Channel} for Jellyfin ({Error}); it examines the stream itself", _label, ex.Message);
+                break;
             }
+
+            took(buffer.AsMemory(0, read));
+            tracker.Feed(buffer.AsSpan(0, read));
+            await start.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+        }
+
+        var held = start.GetBuffer().AsMemory(0, (int)start.Length);
+        await SaveAsync(held[..(held.Length - (held.Length % 188))], ct).ConfigureAwait(false);
+        await send(held, ct).ConfigureAwait(false);
+
+        // A read that was still waiting has the next piece.
+        if (next != null && (read = await next.ConfigureAwait(false)) > 0)
+        {
+            took(buffer.AsMemory(0, read));
+            await send(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Whether Jellyfin lacks the channel's details. Hardly ever waits: the stream takes longer to open.</summary>
+    /// <returns>True when the start of the stream is wanted.</returns>
+    private async Task<bool> WantedAsync()
+    {
+        try
+        {
+            return await _missing.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false) != null;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Saves the channel's details from the start of its stream. Never throws because of a problem with them.</summary>
+    /// <param name="start">The start of the stream, in whole packets.</param>
+    /// <param name="ct">Stops it when the viewer leaves.</param>
+    /// <returns>A task that ends when the stream may go on.</returns>
+    private async Task SaveAsync(ReadOnlyMemory<byte> start, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(FirstOpen.Limit);
+        try
+        {
+            await _owner.SaveAsync((await _missing.ConfigureAwait(false))!, start, _label, Report, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _owner.NotSaved(_label, ex);
         }
     }
 }
