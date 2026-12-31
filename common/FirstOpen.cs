@@ -36,6 +36,9 @@ namespace Jellyfin.Plugin.Shared.Streaming;
 /// </remarks>
 public sealed class FirstOpen
 {
+    /// <summary>Files Jellyfin may have written about the "channel unavailable" message instead of the channel itself.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> FromMessage = new(StringComparer.Ordinal);
+
     private readonly ILibraryManager _library;
     private readonly IMediaSourceManager _sources;
     private readonly IMediaEncoder _encoder;
@@ -118,6 +121,11 @@ public sealed class FirstOpen
                 }
 
                 var file = Path.Join(_paths.CachePath, "mediainfo", Md5(token) + ".json");
+                if (FromMessage.TryRemove(file, out _))
+                {
+                    File.Delete(file);
+                }
+
                 if (!File.Exists(file))
                 {
                     return file;
@@ -213,6 +221,18 @@ public sealed class FirstOpen
         {
             Remove(sample);
             Remove(made);
+        }
+    }
+
+    /// <summary>From here on, what Jellyfin saves in this file is about the message, not the channel.</summary>
+    internal static void MarkFromMessage(string file) => FromMessage[file] = true;
+
+    /// <summary>Removes such a file. It stays marked, as Jellyfin may be about to write it.</summary>
+    internal static void RemoveFromMessage(string file)
+    {
+        if (FromMessage.ContainsKey(file))
+        {
+            Remove(file);
         }
     }
 
@@ -315,6 +335,29 @@ public sealed class ChannelOpening
         {
             took(buffer.AsMemory(0, read));
             await send(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Tells that Jellyfin gets the "channel unavailable" message before anything of the channel itself. When it has no
+    /// details of the channel yet it saves the message's, and keeps them for 30 days, so those have to go again.
+    /// </summary>
+    /// <returns>A task that ends when that is noted.</returns>
+    internal async Task MessageFirstAsync()
+    {
+        if (await _missing.ConfigureAwait(false) is { } file)
+        {
+            FirstOpen.MarkFromMessage(file);
+        }
+    }
+
+    /// <summary>Removes the details saved from the message, when the stream has ended.</summary>
+    /// <returns>A task that ends when they are gone.</returns>
+    internal async Task ForgetMessageAsync()
+    {
+        if (await _missing.ConfigureAwait(false) is { } file)
+        {
+            FirstOpen.RemoveFromMessage(file);
         }
     }
 

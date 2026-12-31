@@ -86,6 +86,18 @@ public class StreamRemuxer
     /// </summary>
     public static TimeSpan SourceWaitTimeout { get; set; } = TimeSpan.FromSeconds(45);
 
+    /// <summary>How often a channel that shows the "unavailable" message is tried again.</summary>
+    public static TimeSpan RetryEvery { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>How far the message runs ahead of the clock, so the player has something to go on while the channel starts.</summary>
+    private const double MessageLead = 10;
+
+    /// <summary>Failures in a row before the message is shown.</summary>
+    private const int FailuresBeforeMessage = 2;
+
+    /// <summary>One failure is enough when it took this long: the viewer has waited long enough.</summary>
+    private const int LongFailureMs = 10_000;
+
     private const string Stalled = "stalled (no data)";
 
     public bool Available => !string.IsNullOrWhiteSpace(_encoder.EncoderPath);
@@ -94,17 +106,23 @@ public class StreamRemuxer
     /// <param name="offsetSeconds">Added to every output timestamp, so a restarted ffmpeg carries on where the last one stopped.</param>
     /// <param name="video">How to handle the picture; copied when null.</param>
     /// <param name="id">The stream's id, sent along as its service name so that Now and Next can tell which stream a player has.</param>
-    public static IReadOnlyList<string> BuildArguments(double offsetSeconds = 0, VideoPlan? video = null, string? id = null)
+    /// <param name="repeat">A file to send over and over instead of what comes in on stdin.</param>
+    public static IReadOnlyList<string> BuildArguments(double offsetSeconds = 0, VideoPlan? video = null, string? id = null, string? repeat = null)
     {
         video ??= VideoPlan.CopyPlan;
         var args = new List<string> { "-hide_banner", "-nostats", "-loglevel", "warning" };
         args.AddRange(video.BeforeInput);
+        if (repeat != null)
+        {
+            args.AddRange(["-stream_loop", "-1"]);
+        }
+
         args.AddRange(new[]
         {
             // Input: the decrypted, remapped segments HlsFeeder writes to stdin.
             "-f", "mpegts",
             "-fflags", "+genpts+discardcorrupt",
-            "-i", "pipe:0",
+            "-i", repeat ?? "pipe:0",
             "-map", "0:v:0", "-map", "0:a:0?"
         });
         args.AddRange(video.Output);
@@ -135,17 +153,25 @@ public class StreamRemuxer
     /// Copies the remuxed stream to <paramref name="output"/> until the client goes away. If ffmpeg stops while
     /// the client is still watching (the service ended the playlist, a network error...), a new ffmpeg is started on a
     /// fresh stream URL and its timestamps carry on from the old one, so Jellyfin sees one unbroken feed.
+    /// While the channel can't be played at all, a message says so (see <see cref="UnavailableMessage"/>), until it can.
     /// </summary>
     /// <param name="getUrl">Returns a stream URL; the argument is true when a brand-new session is wanted.</param>
     /// <param name="wordsSeen">Told once, when the channel's first subtitle arrives.</param>
     /// <param name="opening">Gets the start of the stream when Jellyfin doesn't know the channel yet: see <see cref="FirstOpen"/>.</param>
+    /// <param name="logo">Returns the channel's logo, for the message. Only asked for when it is needed.</param>
+    /// <param name="message">Whether to show the message; without it the stream ends when the channel can't be played.</param>
     public async Task CopyToAsync(
         Func<bool, CancellationToken, Task<string>> getUrl, Stream output, string label, CancellationToken ct, ActiveStream? active = null, Action? wordsSeen = null,
-        ChannelOpening? opening = null)
+        ChannelOpening? opening = null, Func<byte[]?>? logo = null, bool message = true)
     {
         using var live = new LiveSubtitles(_source.Name, wordsSeen);
         var offset = 0.0;
         var quickFailures = 0;
+        string? ready = null;
+        var messageFirst = false;
+
+        // When the player will have played everything sent so far, on the clock of Environment.TickCount64.
+        var playedAt = 0L;
         var video = PlanVideo(false);
         if (video.Encoder != "copy")
         {
@@ -158,42 +184,50 @@ public class StreamRemuxer
         await using var keepAlive = new KeepAliveOutput(output, _source, _logger, label, ct);
         for (var attempt = 0; !ct.IsCancellationRequested; attempt++)
         {
-            string url;
+            var runStarted = Environment.TickCount64;
+            string? url = ready;
             try
             {
-                url = await getUrl(attempt > 0, ct).ConfigureAwait(false);
+                url ??= await getUrl(attempt > 0, ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException)
+            catch (Exception ex) when (message ? !ct.IsCancellationRequested : ex is HttpRequestException or InvalidOperationException)
             {
                 _logger.LogWarning(ex, "Could not open a " + _source.Name + " session for {Channel}", label);
-                Activity.Add(ActivityKind.Error, "Could not open a " + _source.Name + " session: " + ex.Message, label);
-                return;
+                Activity.Add(ActivityKind.Error, "Could not open a " + _source.Name + " session: " + _source.Sanitize(ex.Message), label);
+                if (!message)
+                {
+                    return;
+                }
             }
 
-            var runStarted = Environment.TickCount64;
-            var (sent, exitCode, errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, live, attempt == 0 ? opening : null, ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested)
+            ready = null;
+            var sent = 0.0;
+            if (url != null)
             {
-                break;
-            }
+                (sent, var exitCode, var errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, live, attempt == 0 ? opening : null, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
 
-            _logger.LogWarning(
-                _source.Name + " stream for {Channel}: ffmpeg stopped after {Seconds:0.0}s (exit {Code}){Errors}; restarting it",
-                label,
-                sent,
-                exitCode,
-                errors.Length == 0 ? string.Empty : ": " + _source.Sanitize(errors.Length > 600 ? errors[^600..] : errors));
-            Activity.Add(ActivityKind.Warning, FormattableString.Invariant($"ffmpeg stopped after {sent:0.0}s (exit {exitCode}); restarting on a fresh session"), label);
-            if (errors.Length > 0 && errors != Stalled)
-            {
-                // What ffmpeg said last, so the plugin's own log is enough to see why.
-                var said = _source.Sanitize(errors.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1].Trim());
-                Activity.Add(ActivityKind.Warning, "What ffmpeg said last: " + (said.Length > 300 ? said[..300] : said), label);
+                _logger.LogWarning(
+                    _source.Name + " stream for {Channel}: ffmpeg stopped after {Seconds:0.0}s (exit {Code}){Errors}; restarting it",
+                    label,
+                    sent,
+                    exitCode,
+                    errors.Length == 0 ? string.Empty : ": " + _source.Sanitize(errors.Length > 600 ? errors[^600..] : errors));
+                Activity.Add(ActivityKind.Warning, FormattableString.Invariant($"ffmpeg stopped after {sent:0.0}s (exit {exitCode}); restarting on a fresh session"), label);
+                if (errors.Length > 0 && errors != Stalled)
+                {
+                    // What ffmpeg said last, so the plugin's own log is enough to see why.
+                    var said = _source.Sanitize(errors.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1].Trim());
+                    Activity.Add(ActivityKind.Warning, "What ffmpeg said last: " + (said.Length > 300 ? said[..300] : said), label);
+                }
             }
-
 
             // The next ffmpeg's first frame lands one frame after this one's last.
-            offset += sent + (1 / 30.0);
+            offset += sent > 0 ? sent + (1 / 30.0) : 0;
+            playedAt = Math.Max(runStarted, playedAt) + (long)(sent * 1000);
             quickFailures = sent < 5 ? quickFailures + 1 : 0;
             if (quickFailures > 0 && video.Hardware)
             {
@@ -202,6 +236,34 @@ public class StreamRemuxer
                 _logger.LogWarning(
                     _source.Name + " stream for {Channel}: the hardware encoder failed; re-encoding with {Encoder} instead", label, video.Encoder);
                 Activity.Add(ActivityKind.Warning, $"Hardware encoder failed; using {video.Encoder} instead", label);
+            }
+
+            if (message && (quickFailures >= FailuresBeforeMessage || (quickFailures > 0 && Environment.TickCount64 - runStarted >= LongFailureMs)))
+            {
+                if (offset <= 0 && opening != null)
+                {
+                    messageFirst = true;
+                    await opening.MessageFirstAsync().ConfigureAwait(false);
+                }
+
+                var messageStarted = Environment.TickCount64;
+                (var shown, ready) = await ShowMessageAsync(getUrl, logo, offset, playedAt, video, keepAlive, label, active, live, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                playedAt = Math.Max(messageStarted, playedAt) + (long)(shown * 1000);
+
+                // Its sound can be slightly ahead of its picture where it was cut off.
+                offset += shown > 0 ? shown + 0.25 : 0;
+                if (ready != null)
+                {
+                    continue;
+                }
+
+                // It couldn't be shown: go on without it.
+                message = false;
             }
 
             if (quickFailures >= 5)
@@ -223,6 +285,11 @@ public class StreamRemuxer
             {
                 break;
             }
+        }
+
+        if (messageFirst)
+        {
+            await opening!.ForgetMessageAsync().ConfigureAwait(false);
         }
 
         _logger.LogInformation(_source.Name + " stream stopped for {Channel}", label);
@@ -267,7 +334,8 @@ public class StreamRemuxer
             end,
             label,
             stop.Token,
-            opening: opening).ConfigureAwait(false);
+            opening: opening,
+            message: false).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         return saved;
     }
@@ -275,10 +343,206 @@ public class StreamRemuxer
     /// <summary>The first data arrives when the details have been dealt with, and nothing more is needed.</summary>
     private sealed class EndAtFirstWrite(CancellationTokenSource stop) : MemoryStream
     {
+        public bool Written { get; private set; }
+
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            Written |= buffer.Length > 0;
             stop.Cancel();
             return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// Sends the "channel unavailable" message until the channel can be played again. Returns the seconds of it that were
+    /// sent, and a stream URL that works, or null when the message couldn't be shown (any longer).
+    /// </summary>
+    private async Task<(double Sent, string? Url)> ShowMessageAsync(
+        Func<bool, CancellationToken, Task<string>> getUrl, Func<byte[]?>? logo, double offset, long playedAt, VideoPlan video, KeepAliveOutput output, string label,
+        ActiveStream? active, LiveSubtitles live, CancellationToken ct)
+    {
+        string file;
+        try
+        {
+            byte[]? picture = null;
+            try
+            {
+                picture = logo?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "No logo for the message of {Channel}", label);
+            }
+
+            // Jellyfin's cache folder; it removes what is older than 30 days.
+            var folder = Path.Join(string.IsNullOrEmpty(_paths.CachePath) ? Path.GetTempPath() : _paths.CachePath, "livetv-unavailable");
+            file = await UnavailableMessage.FileAsync(_encoder.EncoderPath, folder, picture, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, _source.Name + " stream for {Channel}: could not make the \"channel unavailable\" message", label);
+            }
+
+            return (0, null);
+        }
+
+        _logger.LogWarning(
+            _source.Name + " stream for {Channel}: can't be played now; showing a message and trying again every {Seconds}s", label, (int)RetryEvery.TotalSeconds);
+        Activity.Add(ActivityKind.Warning, $"Channel can't be played; showing a message and trying again every {(int)RetryEvery.TotalSeconds}s", label);
+
+        output.NewSource();
+        var psi = new ProcessStartInfo
+        {
+            FileName = _encoder.EncoderPath,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (var arg in BuildArguments(offset, video, live.Id, file))
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using var proc = new Process { StartInfo = psi };
+        proc.Start();
+        active?.SetFfmpeg(proc);
+        var stderr = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var back = WaitUntilItPlaysAsync(getUrl, label, stop.Token);
+        var tracker = new TsPtsTracker();
+        var started = 0L;
+        try
+        {
+            var buffer = new byte[188 * 1024];
+            var filled = 0;
+            while (!back.IsCompleted && !ct.IsCancellationRequested)
+            {
+                // ffmpeg would send it as fast as it can. It waits by itself when nothing is read.
+                // What the player still had to play counts, or every new try would put it further behind.
+                var early = started == 0 ? 0 : tracker.Duration - MessageLead - ((Environment.TickCount64 - Math.Max(started, playedAt)) / 1000.0);
+                if (early > 0)
+                {
+                    await Task.WhenAny(back, Task.Delay(TimeSpan.FromSeconds(early), ct)).ConfigureAwait(false);
+                    continue;
+                }
+
+                var read = await proc.StandardOutput.BaseStream.ReadAsync(buffer.AsMemory(filled), ct).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    _logger.LogWarning(_source.Name + " stream for {Channel}: ffmpeg stopped sending the message", label);
+                    break;
+                }
+
+                started = started == 0 ? Environment.TickCount64 : started;
+                filled += read;
+
+                // The message is cut off when the channel is back. Half a picture there could stop a player, so only
+                // whole ones are sent: up to where the last one starts.
+                var whole = LastStart(buffer.AsSpan(0, filled));
+                if (whole == 0 && filled == buffer.Length)
+                {
+                    whole = filled; // never seen: a picture of this size
+                }
+
+                tracker.Feed(buffer.AsSpan(0, whole));
+                live.SetEdge(tracker.LastSeconds ?? 0);
+                await output.WriteAsync(buffer.AsMemory(0, whole), ct).ConfigureAwait(false);
+                buffer.AsSpan(whole, filled - whole).CopyTo(buffer);
+                filled -= whole;
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException)
+        {
+            // The viewer stopped watching.
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                proc.Kill(true);
+            }
+            catch (InvalidOperationException)
+            {
+                // It has stopped already.
+            }
+
+            await proc.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            active?.SetFfmpeg(null);
+        }
+
+        var said = (await stderr.ConfigureAwait(false)).Trim();
+        if (said.Length > 0)
+        {
+            _logger.LogDebug(_source.Name + " stream {Channel} message ffmpeg: {Lines}", label, said);
+        }
+
+        var url = await back.ConfigureAwait(false);
+        if (url != null && !ct.IsCancellationRequested)
+        {
+            _logger.LogInformation(_source.Name + " stream for {Channel}: can be played again after {Seconds:0}s of the message", label, tracker.Duration);
+            Activity.Add(ActivityKind.Stream, FormattableString.Invariant($"Channel is back after showing the message for {(Environment.TickCount64 - started) / 1000}s"), label);
+        }
+
+        return (tracker.Duration, url);
+    }
+
+    /// <summary>Where the last picture, piece of sound or table starts in whole MPEG-TS packets; ffmpeg writes them one after the other.</summary>
+    private static int LastStart(ReadOnlySpan<byte> packets)
+    {
+        for (var at = (packets.Length / 188 * 188) - 188; at > 0; at -= 188)
+        {
+            if ((packets[at + 1] & 0x40) != 0)
+            {
+                return at;
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>Tries the channel every now and then. Returns a URL a piece of the channel was just downloaded from, or null when stopped.</summary>
+    private async Task<string?> WaitUntilItPlaysAsync(Func<bool, CancellationToken, Task<string>> getUrl, string label, CancellationToken ct)
+    {
+        // The same failure every time would fill the log.
+        Activity.Mute();
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(RetryEvery, ct).ConfigureAwait(false);
+                var url = await getUrl(true, ct).ConfigureAwait(false);
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(TimeSpan.FromSeconds(30));
+                using var piece = new EndAtFirstWrite(limit);
+                try
+                {
+                    var http = _httpFactory.CreateClient(MediaBrowser.Common.Net.NamedClient.Default);
+                    await new HlsFeeder(http, _source, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, label).RunAsync(url, piece, limit.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // A piece arrived, or it took too long.
+                }
+
+                if (piece.Written)
+                {
+                    return url;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                _logger.LogDebug(ex, _source.Name + " stream for {Channel}: still can't be played", label);
+            }
         }
     }
 

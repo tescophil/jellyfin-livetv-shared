@@ -3,6 +3,7 @@
        ../common/Common.props. See README.md. -->
   <ItemGroup>
     <Compile Include="$(MSBuildThisFileDirectory)*.cs" LinkBase="Shared" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)unavailable.png" LogicalName="Shared.unavailable.png" />
     <Using Include="Jellyfin.Plugin.Shared.Streaming" />
   </ItemGroup>
 </Project>
