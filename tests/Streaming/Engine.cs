@@ -54,6 +54,9 @@ internal static class Engine
 
     public sealed record Runner(StreamRemuxer Remuxer)
     {
+        public Task Run(Func<bool, CancellationToken, Task<string>> getUrl, Stream output, byte[]? logo, ChannelOpening? opening, CancellationToken ct) =>
+            Remuxer.CopyToAsync(getUrl, output, "Test", ct, opening: opening, logo: () => logo);
+
         public Task Run(Func<bool, CancellationToken, Task<string>> getUrl, Stream output, CancellationToken ct) =>
             Remuxer.CopyToAsync(getUrl, output, "Test", ct);
 
