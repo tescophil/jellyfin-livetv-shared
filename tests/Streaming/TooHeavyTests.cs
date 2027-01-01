@@ -42,6 +42,13 @@ public sealed class TooHeavyTests
         Assert.InRange(Run(60, _ => null, _ => 0.9, _ => 1) ?? 999, 4, 10);
 
     [Fact]
+    public void ABigPictureWithNothingOutYet_IsFoundSooner()
+    {
+        var check = new RealTimeCheck(true);
+        Assert.Equal(4, Enumerable.Range(0, 20).First(t => check.TooSlow(t, null, 0.9, 1)));
+    }
+
+    [Fact]
     public void ABusyReencodeThatKeepsUp_IsLeftAlone() =>
         Assert.Null(Run(600, t => t < 3 ? null : t - 2, _ => 0.9, _ => 0.98));
 
@@ -57,7 +64,11 @@ public sealed class TooHeavyTests
 
     [Fact]
     public void SomethingElseUsingTheCpu_IsNotTheReencode() =>
-        Assert.Null(Run(120, t => t * 0.5, _ => 0.1, _ => 1));
+        Assert.Null(Run(120, t => t * 0.5, _ => 0.15, _ => 1));
+
+    [Fact]
+    public void AReencodeThatSometimesGetsLessOfTheCpu_IsStillFound() =>
+        Assert.InRange(Run(60, t => t * 0.3, t => t % 3 == 0 ? 0.2 : 0.35, _ => 1) ?? 999, 4, 12);
 
     [Fact]
     public void WhereTheMachinesUseIsNotKnown_FfmpegsOwnCounts()

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -8,6 +9,9 @@ using Jellyfin.Plugin.Shared.Cpu;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.LiveTv;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -27,6 +31,9 @@ public sealed class TooHeavyOptions
 
     /// <summary>The logo of the channel with this name in Jellyfin, for the message.</summary>
     public Func<IServiceProvider, string, byte[]?> Logo { get; init; } = (_, _) => null;
+
+    /// <summary>Where to remember what was too much for the server, so a restart doesn't forget it.</summary>
+    public Func<string?> Memory { get; init; } = () => null;
 
     /// <summary>Called with a message and the channel's name, for the plugin's own activity log.</summary>
     public Action<string, string>? Report { get; init; }
@@ -57,16 +64,27 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
 
     private static readonly TimeSpan Look = TimeSpan.FromSeconds(1);
 
-    /// <summary>How long it is remembered that the server can't do a channel. Not for ever: its stream can change.</summary>
-    private static readonly TimeSpan Remember = TimeSpan.FromDays(1);
+    /// <summary>How long it is remembered that the server can't do a channel. Not for long: something else may have been busy too.</summary>
+    private static readonly TimeSpan Remember = TimeSpan.FromHours(1);
+
+    /// <summary>The same for pictures larger than 1080p, where there is little doubt.</summary>
+    private static readonly TimeSpan RememberBig = TimeSpan.FromDays(7);
+
+    private static readonly TimeSpan ForgetPlayback = TimeSpan.FromDays(1);
+
+    /// <summary>How long after a player's last request its re-encodes are still stopped.</summary>
+    private static readonly TimeSpan Guard = TimeSpan.FromMinutes(1);
 
     private readonly TooHeavyOptions _options;
 
     /// <summary>By playback (each has an id of its own).</summary>
     private readonly ConcurrentDictionary<string, Playback> _playbacks = new(StringComparer.Ordinal);
 
-    /// <summary>What was too much for the server, and when that was found.</summary>
+    /// <summary>What was too much for the server, and until when that is remembered.</summary>
     private readonly ConcurrentDictionary<string, DateTime> _tooHeavy = new(StringComparer.Ordinal);
+
+    private readonly object _memoryLock = new();
+    private bool _memoryRead;
 
     /// <summary>Initializes a new instance of the <see cref="TooHeavyFilter"/> class.</summary>
     /// <param name="options">The plugin's.</param>
@@ -92,25 +110,50 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
 
         var services = context.HttpContext.RequestServices;
         var ct = context.HttpContext.RequestAborted;
-        if (playback.Stopped && await MessageAsync(playback, services, ct).ConfigureAwait(false) is { } message)
+
+        // One request at a time. A player that gives up waiting asks again, and Jellyfin would keep that request in a queue
+        // behind the first: when the first one's ffmpeg is stopped, the next would start another.
+        var turn = playback.Turn.WaitAsync(ct);
+        if (!playback.Stopped)
         {
-            context.Result = message;
+            await Task.WhenAny(turn, playback.WhenStopped).ConfigureAwait(false);
+        }
+
+        if (playback.Stopped)
+        {
+            _ = turn.ContinueWith(_ => playback.Turn.Release(), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+            if (await MessageAsync(playback, services, ct).ConfigureAwait(false) is { } message)
+            {
+                context.Result = message;
+                return;
+            }
+
+            // Not even the message could be made. Better an error than the re-encode again.
+            context.Result = new StatusCodeResult(503);
             return;
         }
 
-        var done = await next().ConfigureAwait(false);
-        if (playback.Stopped)
+        await turn.ConfigureAwait(false);
+        try
         {
-            // Stopping its ffmpeg makes Jellyfin's own answer an error, or a playlist whose files are gone.
-            if (await MessageAsync(playback, services, ct).ConfigureAwait(false) is { } instead)
+            var done = await next().ConfigureAwait(false);
+            if (playback.Stopped)
             {
-                done.Exception = null;
-                done.Result = instead;
+                // Stopping its ffmpeg makes Jellyfin's own answer an error, or a playlist whose files are gone.
+                if (await MessageAsync(playback, services, ct).ConfigureAwait(false) is { } instead)
+                {
+                    done.Exception = null;
+                    done.Result = instead;
+                }
+            }
+            else if (done.Result is ContentResult { Content: { } playlist })
+            {
+                playback.Next = NextSegment(playlist);
             }
         }
-        else if (done.Result is ContentResult { Content: { } playlist })
+        finally
         {
-            playback.Next = NextSegment(playlist);
+            playback.Turn.Release();
         }
     }
 
@@ -162,12 +205,13 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
 #pragma warning disable CA1031 // Whatever goes wrong here, playback must carry on the way Jellyfin does it by itself.
         try
         {
-            if (!_options.Enabled() || !Ours(services, services.GetRequiredService<IMediaSourceManager>().GetLiveStreamInfo(liveStreamId)?.TunerHostId))
+            var stream = services.GetRequiredService<IMediaSourceManager>().GetLiveStreamInfo(liveStreamId);
+            if (!_options.Enabled() || !Ours(services, stream?.TunerHostId))
             {
                 return null;
             }
 
-            foreach (var old in _playbacks.Where(x => DateTime.UtcNow - x.Value.Seen > Remember && !x.Value.Watched).Select(x => x.Key).ToList())
+            foreach (var old in _playbacks.Where(x => DateTime.UtcNow - x.Value.Seen > ForgetPlayback && !x.Value.Watched).Select(x => x.Key).ToList())
             {
                 _playbacks.TryRemove(old, out _);
             }
@@ -175,14 +219,15 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
             var channel = args.TryGetValue("itemId", out var i) && i is Guid item
                 ? services.GetRequiredService<ILibraryManager>().GetItemById(item)?.Name
                 : null;
-            var playback = new Playback(id, args.TryGetValue("deviceId", out var d) ? d as string ?? string.Empty : string.Empty, channel ?? string.Empty, Key(services, args));
+            var playback = new Playback(id, args.TryGetValue("deviceId", out var d) ? d as string ?? string.Empty : string.Empty, channel ?? string.Empty, Key(services, args, stream?.MediaSource, out var big), big);
             if (!_playbacks.TryAdd(id, playback))
             {
                 return _playbacks[id];
             }
 
             var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger<TooHeavyFilter>();
-            if (_tooHeavy.TryGetValue(playback.Key, out var found) && DateTime.UtcNow - found < Remember)
+            ReadMemory(logger);
+            if (_tooHeavy.TryGetValue(playback.Key, out var until) && DateTime.UtcNow < until)
             {
                 playback.Stop();
                 Say(logger, playback, "Still too much for this server to re-encode; showing a message straight away");
@@ -193,7 +238,8 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
             playback.Watched = true;
             var logs = services.GetRequiredService<IApplicationPaths>().LogDirectoryPath;
             var begun = DateTime.UtcNow.AddSeconds(-2);
-            _ = Task.Run(() => WatchAsync(playback, transcodes, logs, begun, logger));
+            var sessions = services.GetRequiredService<ISessionManager>();
+            _ = Task.Run(() => WatchAsync(playback, transcodes, sessions, logs, begun, logger));
             return playback;
         }
         catch (Exception ex)
@@ -205,7 +251,7 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
     }
 
     /// <summary>Follows a playback's ffmpeg until it ends or proves too much for the server.</summary>
-    private async Task WatchAsync(Playback playback, ITranscodeManager transcodes, string logs, DateTime begun, ILogger logger)
+    private async Task WatchAsync(Playback playback, ITranscodeManager transcodes, ISessionManager sessions, string logs, DateTime begun, ILogger logger)
     {
         try
         {
@@ -229,7 +275,7 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
             }
 
             playback.Encoding = Stopwatch.GetTimestamp();
-            var check = new RealTimeCheck();
+            var check = new RealTimeCheck(playback.Big);
             var clock = Stopwatch.StartNew();
             double time = 0;
             var used = TimeSpan.Zero;
@@ -258,11 +304,12 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
                     var last = going.Count == 0 ? playback : going[^1];
                     if (going.Count <= 1)
                     {
-                        _tooHeavy[playback.Key] = DateTime.UtcNow;
+                        _tooHeavy[playback.Key] = DateTime.UtcNow + (playback.Big ? RememberBig : Remember);
+                        WriteMemory(logger);
                     }
 
-                    await StopAsync(last, transcodes, logger, going.Count, check.Speed, now).ConfigureAwait(false);
-                    check = new RealTimeCheck();
+                    await StopAsync(last, transcodes, sessions, logger, going.Count, check.Speed, now).ConfigureAwait(false);
+                    check = new RealTimeCheck(playback.Big);
                     continue;
                 }
 
@@ -283,13 +330,106 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
         }
     }
 
-    private async Task StopAsync(Playback playback, ITranscodeManager transcodes, ILogger logger, int going, double speed, double after)
+    private async Task StopAsync(Playback playback, ITranscodeManager transcodes, ISessionManager sessions, ILogger logger, int going, double speed, double after)
     {
         playback.Stop();
         Say(logger, playback, string.Create(
             CultureInfo.InvariantCulture,
             $"This server can't re-encode the video in real time ({speed:0.0}x after {after:0}s{(going > 1 ? $", with {going} streams being re-encoded" : string.Empty)}); stopped it and showing a message"));
+        await EndAsync(playback, transcodes, sessions).ConfigureAwait(false);
+
+        // Whatever asks for it, this playback gets no other re-encode.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (DateTime.UtcNow - playback.Seen < Guard)
+                {
+                    await Task.Delay(Look).ConfigureAwait(false);
+                    if (await EndAsync(playback, transcodes, sessions).ConfigureAwait(false))
+                    {
+                        logger.LogInformation("{Channel}: stopped another re-encode for the same player", playback.Channel);
+                    }
+                }
+            }
+#pragma warning disable CA1031 // Nothing waits for this.
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Stopped guarding {Channel}", playback.Channel);
+            }
+#pragma warning restore CA1031
+        });
+    }
+
+    /// <summary>Ends a playback's ffmpeg. Returns whether there was one.</summary>
+    private static async Task<bool> EndAsync(Playback playback, ITranscodeManager transcodes, ISessionManager sessions)
+    {
+        if (transcodes.GetTranscodingJob(playback.Id) is not { } job)
+        {
+            return false;
+        }
+
+        try
+        {
+            // Jellyfin asks ffmpeg to finish first, which takes one that is this far behind seconds of full CPU.
+            job.Process?.Kill();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // It hasn't started, or has ended.
+        }
+
         await transcodes.KillTranscodingJobs(playback.Device, playback.Id, _ => true).ConfigureAwait(false);
+
+        // Or Jellyfin's dashboard goes on showing the re-encode that was stopped.
+        sessions.ClearTranscodingInfo(playback.Device);
+        return true;
+    }
+
+    private void ReadMemory(ILogger logger)
+    {
+        lock (_memoryLock)
+        {
+            if (_memoryRead)
+            {
+                return;
+            }
+
+            _memoryRead = true;
+            try
+            {
+                if (_options.Memory() is { } file && File.Exists(file))
+                {
+                    foreach (var (key, until) in JsonSerializer.Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(file)) ?? [])
+                    {
+                        _tooHeavy.TryAdd(key, until);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                logger.LogDebug(ex, "Could not read what was too heavy to re-encode");
+            }
+        }
+    }
+
+    private void WriteMemory(ILogger logger)
+    {
+        lock (_memoryLock)
+        {
+            try
+            {
+                if (_options.Memory() is { } file)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    File.WriteAllText(file, JsonSerializer.Serialize(_tooHeavy.Where(x => x.Value > DateTime.UtcNow).ToDictionary(x => x.Key, x => x.Value)));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                logger.LogDebug(ex, "Could not save what was too heavy to re-encode");
+            }
+        }
     }
 
     private void Say(ILogger logger, Playback playback, string message)
@@ -360,18 +500,25 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
         return File.Exists(file) ? new PhysicalFileResult(Path.GetFullPath(file), "video/mp2t") : null;
     }
 
-    /// <summary>What decides how heavy it is: the channel, what the player wants of it, and how Jellyfin is set to encode.</summary>
-    private static string Key(IServiceProvider services, IDictionary<string, object?> args)
+    /// <summary>
+    /// What decides how heavy it is: the picture, what the player wants of it, and how Jellyfin is set to encode. Pictures larger
+    /// than 1080p are all alike, so what is found for one channel goes for the others; smaller ones go by channel.
+    /// </summary>
+    private static string Key(IServiceProvider services, IDictionary<string, object?> args, MediaSourceInfo? source, out bool big)
     {
+        var video = source?.MediaStreams?.FirstOrDefault(s => s.Type == MediaStreamType.Video);
+        big = video is { Width: > 1920 } or { Height: > 1088 };
         var key = new StringBuilder();
-        foreach (var name in new[] { "itemId", "videoCodec", "width", "height", "maxWidth", "maxHeight", "allowVideoStreamCopy" })
+        key.Append(CultureInfo.InvariantCulture, $"{(big ? $"{video!.Codec} {video.Profile} {video.Level} {video.BitDepth} {video.VideoRange} {video.Width}x{video.Height} {video.RealFrameRate:0}" : args.TryGetValue("itemId", out var i) ? i : null)}|");
+        foreach (var name in new[] { "videoCodec", "width", "height", "maxWidth", "maxHeight", "allowVideoStreamCopy" })
         {
             key.Append(CultureInfo.InvariantCulture, $"{(args.TryGetValue(name, out var v) ? v : null)}|");
         }
 
         // A player measures its connection each time, so only a clearly different bit rate is another choice.
         key.Append(args.TryGetValue("videoBitRate", out var b) && b is int rate and > 0 ? Math.Round(Math.Log2(rate)) : 0);
-        return key.Append('|').Append(JsonSerializer.Serialize(services.GetRequiredService<IConfigurationManager>().GetEncodingOptions())).ToString();
+        key.Append('|').Append(JsonSerializer.Serialize(services.GetRequiredService<IConfigurationManager>().GetEncodingOptions()));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())), 0, 16);
     }
 
     private bool Ours(IServiceProvider services, string? tunerId) =>
@@ -389,9 +536,9 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
     [GeneratedRegex("^" + SegmentFolder + "[0-9a-f]{20}$", RegexOptions.CultureInvariant)]
     private static partial Regex MessageName();
 
-    private sealed class Playback(string id, string device, string channel, string key)
+    private sealed class Playback(string id, string device, string channel, string key, bool big)
     {
-        private volatile bool _stopped;
+        private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public string Id { get; } = id;
 
@@ -401,6 +548,14 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
 
         public string Key { get; } = key;
 
+        /// <summary>Its picture is larger than 1080p.</summary>
+        public bool Big { get; } = big;
+
+        /// <summary>Lets its requests in one at a time.</summary>
+        public SemaphoreSlim Turn { get; } = new(1, 1);
+
+        public Task WhenStopped => _stopped.Task;
+
         public DateTime Seen { get; set; } = DateTime.UtcNow;
 
         public bool Watched { get; set; }
@@ -409,7 +564,7 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
         public long? Encoding { get; set; }
 
         /// <summary>The player gets the message from now on.</summary>
-        public bool Stopped => _stopped;
+        public bool Stopped => _stopped.Task.IsCompleted;
 
         /// <summary>The number the message's first segment gets, after those the player has.</summary>
         public long Next { get; set; }
@@ -418,6 +573,6 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
 
         public long Shown { get; set; }
 
-        public void Stop() => _stopped = true;
+        public void Stop() => _stopped.TrySetResult();
     }
 }
