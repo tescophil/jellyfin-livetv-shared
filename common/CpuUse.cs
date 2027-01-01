@@ -198,7 +198,8 @@ public static partial class CpuUse
         }
     }
 
-    private static (long Busy, long Total)? Machine()
+    /// <summary>The machine's CPU time so far, in ticks; null where that isn't available (not Linux).</summary>
+    internal static (long Busy, long Total)? Machine()
     {
         try
         {

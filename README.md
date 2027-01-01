@@ -44,6 +44,7 @@ doesn't import it: its streams need no repairs.
 | `RequestPacer.cs` | Spreads out bulk requests, slows the checks while someone watches, and stops for a minute after "too many requests" |
 | `SubtitleFollower.cs`, `WebVtt.cs` | Follow a channel's WebVTT track beside the picture and time it on the clock of the stream sent to Jellyfin |
 | `UnavailableMessage.cs`, `unavailable.png` | The "Sorry, this channel is temporarily unavailable" video, with the channel's logo, sent while a channel can't be played (`tools/make_unavailable.py` draws the words) |
+| `TooHeavyFilter.cs`, `RealTimeCheck.cs`, `FfmpegLog.cs`, `tooheavy.png` | Stops Jellyfin re-encoding a channel for a player when the server can't do it in real time, and shows that viewer a message. Register the filter after `CopyOnRetryFilter` |
 | `KeepAliveOutput.cs` | Keeps Jellyfin's stream open while the service is slow |
 | `ActiveStreams.cs`, `StreamStats.cs`, `Activity.cs` | What the settings page shows: streams running, counts and the log |
 
