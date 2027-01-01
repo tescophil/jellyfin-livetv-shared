@@ -212,7 +212,9 @@ public sealed class FirstOpen
             File.Move(made, file, false);
             _logger.Log(
                 ahead ? LogLevel.Debug : LogLevel.Information,
-                "First time {Channel} is opened: saved its details for Jellyfin in {Seconds:0.0}s, which saves its three-second wait", label, clock.Elapsed.TotalSeconds);
+                "First time {Channel} is opened: saved its details for Jellyfin in {Seconds:0.0}s, which saves its three-second wait",
+                label,
+                clock.Elapsed.TotalSeconds);
             report?.Invoke(
                 FormattableString.Invariant($"First time open: {video.Codec} {video.Width}x{video.Height} found in {clock.Elapsed.TotalSeconds:0.0}s, so Jellyfin skips its 3-second wait"),
                 label);
