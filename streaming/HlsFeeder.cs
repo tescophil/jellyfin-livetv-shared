@@ -111,7 +111,7 @@ public sealed partial class HlsFeeder
     private static string Short(Uri uri) => uri.Host + uri.AbsolutePath;
 
     /// <summary>Told about the channel's subtitle track and each segment sent, when someone may want subtitles.</summary>
-    public SubtitleFollower? Subtitles { get; set; }
+    public ISubtitleFollower? Subtitles { get; set; }
 
     /// <summary>The first picture's timestamp written to ffmpeg, in seconds.</summary>
     public double? FirstWritten => Volatile.Read(ref _firstWritten) is var first && double.IsNaN(first) ? null : first;
