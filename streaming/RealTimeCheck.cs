@@ -14,7 +14,10 @@ internal sealed class RealTimeCheck
     public const double TooFar = 4;
 
     /// <summary>The share of the machine ffmpeg itself has to use to be what makes it slow.</summary>
-    private const double OwnShare = 0.4;
+    private const double OwnShare = 0.25;
+
+    /// <summary>Below this share ffmpeg is waiting for its source.</summary>
+    private const double Idle = 0.1;
 
     /// <summary>The share of the machine in use, by anything, from which it counts as fully used.</summary>
     private const double Full = 0.8;
@@ -22,11 +25,20 @@ internal sealed class RealTimeCheck
     /// <summary>The share of ffmpeg itself that counts as fully used, where the machine's use can't be read.</summary>
     private const double OwnFull = 0.7;
 
+    /// <summary>What the time before anything comes out counts for.</summary>
+    private readonly double _waiting;
+
     private double _time;
     private double? _position;
     private bool _started;
     private double _busySeconds;
     private double _busyProgress;
+
+    /// <param name="bigSource">
+    /// True for a picture larger than 1080p. An encoder takes in a second or more before anything comes out, so that time counts
+    /// for half; but not when it is likely to be too much anyway, as every second of that holds up the whole server.
+    /// </param>
+    public RealTimeCheck(bool bigSource = false) => _waiting = bigSource ? 1 : 0.5;
 
     /// <summary>How far it has fallen behind while the CPU was fully used, in seconds.</summary>
     public double Behind { get; private set; }
@@ -54,7 +66,7 @@ internal sealed class RealTimeCheck
             return false;
         }
 
-        if (own < OwnShare)
+        if (own < Idle)
         {
             // ffmpeg has done all there was to do, or something else uses the CPU.
             Behind = 0;
@@ -62,18 +74,16 @@ internal sealed class RealTimeCheck
             return false;
         }
 
-        if (machine is { } m ? m < Full : own < OwnFull)
+        if (own < OwnShare || (machine is { } m ? m < Full : own < OwnFull))
         {
-            // Working, with CPU to spare: if it falls behind now, that is its source.
+            // Working, but not at full stretch: if it falls behind now, that isn't its own doing. It can catch up, though.
             Behind = Math.Max(0, Behind + Math.Min(0, passed - made));
             return false;
         }
 
         _busySeconds += passed;
         _busyProgress += made;
-
-        // An encoder takes in a second or more before anything comes out, so the time before that counts for half.
-        Behind = Math.Max(0, Behind + (waiting ? passed / 2 : passed - made));
+        Behind = Math.Max(0, Behind + (waiting ? passed * _waiting : passed - made));
         if (Behind <= 0)
         {
             _busySeconds = _busyProgress = 0;
