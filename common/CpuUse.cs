@@ -186,7 +186,8 @@ public static partial class CpuUse
         return new Counters(Stopwatch.GetTimestamp(), Machine(), jellyfin, ffmpegs);
     }
 
-    private static string CommandLine(int pid)
+    /// <summary>A process's command line, or nothing where that can't be read.</summary>
+    internal static string CommandLine(int pid)
     {
         try
         {
