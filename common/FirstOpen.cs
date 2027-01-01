@@ -262,7 +262,7 @@ public sealed class FirstOpen
 
             // What was only measured differs a little every time; that isn't worth writing it again.
             var now = VideoRate(info, rate.Total);
-            if (video.BitRate is > 0 and var before && (!rate.Stated || Math.Abs(before - now) <= before / 10))
+            if (video.BitRate is > 0 and var before && Math.Abs(before - now) <= before / (rate.Stated ? 10 : 4))
             {
                 return;
             }
