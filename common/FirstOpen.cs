@@ -31,7 +31,12 @@ namespace Jellyfin.Plugin.Shared.Streaming;
 /// same details from the same stream, without the wait. When anything goes wrong here Jellyfin does it all itself, as before.
 /// <para>
 /// Jellyfin keeps whatever it finds. If the stream was broken just then, that is a picture without a size, and the channel
-/// doesn't start for 30 days, even when the stream is fine again. Such a file is removed; any other is never touched.
+/// doesn't start for 30 days, even when the stream is fine again. Such a file is removed.
+/// </para>
+/// <para>
+/// A live stream doesn't say its bit rate either, and Jellyfin then assumes one for its width: 8 Mbps for 720p, 20 for 1080p.
+/// That is far too high for most channels, and a player on a slower connection (or one that remembers being on one) gets the
+/// picture re-encoded for no reason. So the real rate is noted in the file too, also when the file was there already.
 /// </para>
 /// </remarks>
 public sealed class FirstOpen
@@ -76,7 +81,7 @@ public sealed class FirstOpen
     /// <param name="label">The channel's name, for the log.</param>
     /// <returns>What to send the start of the stream with: see <see cref="ChannelOpening.SendStartAsync"/>.</returns>
     public ChannelOpening Begin(string playlistPath, IReadOnlyList<string> addresses, string label) =>
-        new(this, Task.Run(() => FindMissingAsync(playlistPath, _ => addresses, label)), label, false);
+        new(this, Task.Run(() => FindAsync(playlistPath, _ => addresses, label)), label, false);
 
     /// <summary>
     /// The same for a channel nobody is opening, so that its first time is fast as well. What is saved this way is given an
@@ -87,10 +92,10 @@ public sealed class FirstOpen
     /// <param name="label">The channel's name, for the log.</param>
     /// <returns>What to give to the plugin's stream.</returns>
     public ChannelOpening BeginAhead(string playlistPath, Func<string, string> address, string label) =>
-        new(this, Task.Run(() => FindMissingAsync(playlistPath, tuner => [address(tuner[..tuner.IndexOf(playlistPath, StringComparison.OrdinalIgnoreCase)])], label)), label, true);
+        new(this, Task.Run(() => FindAsync(playlistPath, tuner => [address(tuner[..tuner.IndexOf(playlistPath, StringComparison.OrdinalIgnoreCase)])], label)), label, true);
 
-    /// <summary>The file Jellyfin will look for, or null when a good one is there already or it can't be worked out.</summary>
-    private async Task<string?> FindMissingAsync(string playlistPath, Func<string, IReadOnlyList<string>> addresses, string label)
+    /// <summary>The file Jellyfin will look for, and whether a good one is there already. Null when it can't be worked out.</summary>
+    private async Task<Details?> FindAsync(string playlistPath, Func<string, IReadOnlyList<string>> addresses, string label)
     {
         try
         {
@@ -128,17 +133,17 @@ public sealed class FirstOpen
 
                 if (!File.Exists(file))
                 {
-                    return file;
+                    return new(file, true);
                 }
 
                 if (!await LacksPictureSizeAsync(file).ConfigureAwait(false))
                 {
-                    return null;
+                    return new(file, false);
                 }
 
                 _logger.LogInformation("Jellyfin's saved details of {Channel} have no picture size, so it can't start; examining it again", label);
                 File.Delete(file);
-                return file;
+                return new(file, true);
             }
 
             _logger.LogDebug("No Live TV channel found for {Channel}; Jellyfin examines the stream itself", label);
@@ -168,7 +173,7 @@ public sealed class FirstOpen
 
     private static string Md5(string text) => text.GetMD5().ToString("N", CultureInfo.InvariantCulture);
 
-    internal async Task SaveAsync(string file, ReadOnlyMemory<byte> start, string label, Action<string, string>? report, bool ahead, CancellationToken ct)
+    internal async Task SaveAsync(string file, ReadOnlyMemory<byte> start, string label, Action<string, string>? report, bool ahead, StreamRate? rate, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
         var sample = file + "." + Guid.NewGuid().ToString("N") + ".ts";
@@ -193,12 +198,12 @@ public sealed class FirstOpen
                 return;
             }
 
-            // What only a file has. Jellyfin finds none of it in a live stream, and then assumes a bit rate for the picture's size.
+            // What only a file has; a few seconds aren't enough to tell the bit rate from.
             info.Path = null;
             info.Size = null;
             info.RunTimeTicks = null;
             info.Bitrate = null;
-            video.BitRate = null;
+            video.BitRate = rate is { } r ? VideoRate(info, r.Total) : null;
             await using (var stream = File.Create(made))
             {
                 await JsonSerializer.SerializeAsync(stream, info, JsonDefaults.Options, ct).ConfigureAwait(false);
@@ -238,6 +243,58 @@ public sealed class FirstOpen
         }
     }
 
+    /// <summary>Notes the stream's real bit rate in the details Jellyfin has already. Never throws because of a problem with them.</summary>
+    internal async Task NoteRateAsync(string file, StreamRate rate, string label)
+    {
+        var made = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            MediaInfo? info;
+            await using (var stream = File.OpenRead(file))
+            {
+                info = await JsonSerializer.DeserializeAsync<MediaInfo>(stream, JsonDefaults.Options).ConfigureAwait(false);
+            }
+
+            if (info?.MediaStreams?.FirstOrDefault(s => s.Type == MediaStreamType.Video) is not { } video)
+            {
+                return;
+            }
+
+            // What was only measured differs a little every time; that isn't worth writing it again.
+            var now = VideoRate(info, rate.Total);
+            if (video.BitRate is > 0 and var before && (!rate.Stated || Math.Abs(before - now) <= before / 10))
+            {
+                return;
+            }
+
+            video.BitRate = now;
+            await using (var stream = File.Create(made))
+            {
+                await JsonSerializer.SerializeAsync(stream, info, JsonDefaults.Options).ConfigureAwait(false);
+            }
+
+            // Jellyfin clears it out by its age, which stays the same.
+            File.SetLastWriteTimeUtc(made, File.GetLastWriteTimeUtc(file));
+            File.Move(made, file, true);
+            _logger.LogInformation("Noted the real bit rate of {Channel} for Jellyfin: {Rate:0.0} Mbps", label, rate.Total / 1e6);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        {
+            _logger.LogDebug(ex, "Could not note the bit rate of {Channel}", label);
+        }
+        finally
+        {
+            Remove(made);
+        }
+    }
+
+    /// <summary>The picture's part of a stream's rate: Jellyfin adds the sound's to it again.</summary>
+    private static int VideoRate(MediaInfo info, long total)
+    {
+        var sound = info.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio)?.BitRate ?? 0;
+        return (int)Math.Min(int.MaxValue, Math.Max(total - sound, total / 2));
+    }
+
     internal void NotSaved(string label, Exception ex) =>
         _logger.LogInformation("Could not save the details of {Channel} for Jellyfin ({Error}); it examines the stream itself", label, ex.Message);
 
@@ -254,24 +311,42 @@ public sealed class FirstOpen
     }
 }
 
+/// <summary>Jellyfin's file with a channel's details.</summary>
+/// <param name="File">Its path.</param>
+/// <param name="Missing">True when it isn't there yet.</param>
+internal sealed record Details(string File, bool Missing);
+
+/// <summary>The bit rate of a whole stream.</summary>
+/// <param name="Total">Bits per second, picture and sound.</param>
+/// <param name="Stated">True when the service says so itself, false when it was measured.</param>
+public readonly record struct StreamRate(long Total, bool Stated);
+
 /// <summary>One channel being opened.</summary>
 public sealed class ChannelOpening
 {
     private readonly FirstOpen _owner;
-    private readonly Task<string?> _missing;
+    private readonly Task<Details?> _details;
     private readonly string _label;
     private readonly bool _ahead;
 
-    internal ChannelOpening(FirstOpen owner, Task<string?> missing, string label, bool ahead)
+    internal ChannelOpening(FirstOpen owner, Task<Details?> details, string label, bool ahead)
     {
         _owner = owner;
-        _missing = missing;
+        _details = details;
         _label = label;
         _ahead = ahead;
     }
 
     /// <summary>Gets or sets what is called with a message and the channel's name, for the plugin's own activity log.</summary>
     public Action<string, string>? Report { get; set; }
+
+    /// <summary>Gets or sets the stream's rate when the plugin knows it and its address doesn't lead to a playlist that says it.</summary>
+    public long? StatedRate { get; set; }
+
+    /// <summary>Gets or sets what gives the stream's rate once it has started; set by the engine.</summary>
+    internal Func<StreamRate?>? Rate { get; set; }
+
+    private StreamRate? RateNow => StatedRate is > 0 and var stated ? new(stated, true) : Rate?.Invoke();
 
     /// <summary>
     /// Sends the start of a stream. When Jellyfin doesn't know the channel yet, its first seconds are held back until they
@@ -299,6 +374,7 @@ public sealed class ChannelOpening
         took(buffer.AsMemory(0, read));
         if (!await WantedAsync().ConfigureAwait(false))
         {
+            await NoteRateAsync().ConfigureAwait(false);
             await send(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             return;
         }
@@ -347,7 +423,7 @@ public sealed class ChannelOpening
     /// <returns>A task that ends when that is noted.</returns>
     internal async Task MessageFirstAsync()
     {
-        if (await _missing.ConfigureAwait(false) is { } file)
+        if (await _details.ConfigureAwait(false) is { Missing: true, File: var file })
         {
             FirstOpen.MarkFromMessage(file);
         }
@@ -357,7 +433,7 @@ public sealed class ChannelOpening
     /// <returns>A task that ends when they are gone.</returns>
     internal async Task ForgetMessageAsync()
     {
-        if (await _missing.ConfigureAwait(false) is { } file)
+        if (await _details.ConfigureAwait(false) is { Missing: true, File: var file })
         {
             FirstOpen.RemoveFromMessage(file);
         }
@@ -369,11 +445,20 @@ public sealed class ChannelOpening
     {
         try
         {
-            return await _missing.WaitAsync(TimeSpan.FromSeconds(_ahead ? 30 : 1)).ConfigureAwait(false) != null;
+            return await _details.WaitAsync(TimeSpan.FromSeconds(_ahead ? 30 : 1)).ConfigureAwait(false) is { Missing: true };
         }
         catch (TimeoutException)
         {
             return false;
+        }
+    }
+
+    /// <summary>Jellyfin has the channel's details, perhaps without its bit rate. It reads them once the stream's first bytes are there.</summary>
+    private async Task NoteRateAsync()
+    {
+        if (_details is { IsCompletedSuccessfully: true, Result: { Missing: false } known } && RateNow is { } rate)
+        {
+            await _owner.NoteRateAsync(known.File, rate, _label).ConfigureAwait(false);
         }
     }
 
@@ -387,7 +472,7 @@ public sealed class ChannelOpening
         limit.CancelAfter(_ahead ? TimeSpan.FromSeconds(20) : FirstOpen.Limit);
         try
         {
-            await _owner.SaveAsync((await _missing.ConfigureAwait(false))!, start, _label, Report, _ahead, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
+            await _owner.SaveAsync((await _details.ConfigureAwait(false))!.File, start, _label, Report, _ahead, RateNow, limit.Token).WaitAsync(limit.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {

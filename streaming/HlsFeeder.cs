@@ -118,6 +118,26 @@ public sealed partial class HlsFeeder
 
     private double _firstWritten = double.NaN;
 
+    /// <summary>
+    /// The stream's bits per second: what its master playlist says, or else what its segments so far come to. The same when
+    /// the playlist's figure can't be right.
+    /// </summary>
+    public StreamRate? Rate
+    {
+        get
+        {
+            var seconds = Volatile.Read(ref _sentSeconds);
+            var measured = seconds > 0 ? (long)(Interlocked.Read(ref _sentBytes) * 8 / seconds) : 0;
+            var stated = Interlocked.Read(ref _statedRate);
+            return stated >= 100_000 && stated >= measured / 2 ? new StreamRate(stated, true)
+                : measured >= 100_000 ? new StreamRate(measured, false) : null;
+        }
+    }
+
+    private long _statedRate;
+    private long _sentBytes;
+    private double _sentSeconds;
+
     /// <summary>Segments written so far.</summary>
     public int Segments { get; private set; }
 
@@ -335,6 +355,12 @@ public sealed partial class HlsFeeder
                         Subtitles?.Sent(seg, picture.Raw, picture.Output);
                     }
 
+                    if (seg.Duration > 0)
+                    {
+                        Interlocked.Add(ref _sentBytes, buffer.Length);
+                        Volatile.Write(ref _sentSeconds, _sentSeconds + seg.Duration);
+                    }
+
                     SetStage($"writing segment {seg.Sequence} to ffmpeg");
                     await buffer.CopyToAsync(sink, ct).ConfigureAwait(false);
                 }
@@ -387,6 +413,7 @@ public sealed partial class HlsFeeder
             var masterUri = new Uri(url);
             var (variant, audio) = PickVariantAndAudio(text, masterUri);
             url = variant ?? throw new IOException("master playlist has no usable variant");
+            Interlocked.Exchange(ref _statedRate, RateOf(text, masterUri, variant));
             _otherVariants = ListVariants(text, masterUri)
                 .Where(v => !string.Equals(v, variant, StringComparison.Ordinal))
                 .ToList();
@@ -544,6 +571,26 @@ public sealed partial class HlsFeeder
         }
 
         return (video, pick.Line == null ? null : new Uri(baseUri, pick.Uri.Groups[1].Value).ToString());
+    }
+
+    /// <summary>What a master playlist says a variant's bits per second are: the average if it gives that, or else the peak. 0 when it doesn't say.</summary>
+    internal static long RateOf(string master, Uri baseUri, string variant)
+    {
+        var lines = master.Split('\n').Select(l => l.Trim()).ToList();
+        long rate = 0;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (lines[i].StartsWith("#EXT-X-STREAM-INF", StringComparison.Ordinal)
+                && lines.Skip(i + 1).FirstOrDefault(l => l.Length > 0 && l[0] != '#') is { } uri
+                && string.Equals(new Uri(baseUri, uri).ToString(), variant, StringComparison.Ordinal))
+            {
+                var average = Regex.Match(lines[i], @"AVERAGE-BANDWIDTH=(\d+)");
+                var m = average.Success ? average : Regex.Match(lines[i], @"BANDWIDTH=(\d+)");
+                rate = Math.Max(rate, m.Success && long.TryParse(m.Groups[1].Value, out var parsed) ? parsed : 0);
+            }
+        }
+
+        return rate;
     }
 
     /// <summary>Every variant (quality level) in a master playlist, lowest bandwidth first.</summary>

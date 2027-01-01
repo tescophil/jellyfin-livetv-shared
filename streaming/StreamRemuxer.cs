@@ -752,6 +752,7 @@ public class StreamRemuxer
             int read;
             if (opening != null)
             {
+                opening.Rate = () => video.Rate is { } set ? new StreamRate(set, true) : feeder.Rate;
                 opening.Report ??= (message, channel) => Activity.Add(ActivityKind.Stream, message, channel);
                 await opening.SendStartAsync(stdout, buffer, data => Took(data.Span), output.WriteAsync, ct).ConfigureAwait(false);
             }

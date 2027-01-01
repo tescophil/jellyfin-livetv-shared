@@ -32,6 +32,9 @@ public sealed class VideoPlan
     /// <summary>True when a hardware encoder is used (so a software fallback is possible).</summary>
     public bool Hardware { get; private init; }
 
+    /// <summary>The stream's bits per second when re-encoding, sound included; null when it is the source's.</summary>
+    public long? Rate => Mode == Copy ? null : (string.Equals(Mode, Encode720, StringComparison.OrdinalIgnoreCase) ? 3_500_000 : 6_000_000) + 192_000;
+
     /// <summary>Arguments that must come before the input (hardware device set-up).</summary>
     public IReadOnlyList<string> BeforeInput { get; private init; } = Array.Empty<string>();
 
