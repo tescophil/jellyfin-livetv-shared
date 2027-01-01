@@ -62,6 +62,9 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
     /// <summary>Segments of the message in a playlist; the first ones are there at once.</summary>
     private const int InPlaylist = 6;
 
+    /// <summary>How long a later re-encode, which isn't this plugin's, gets to go away before this one is stopped.</summary>
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
+
     private static readonly TimeSpan Look = TimeSpan.FromSeconds(1);
 
     /// <summary>How long it is remembered that the server can't do a channel. Not for long: something else may have been busy too.</summary>
@@ -281,6 +284,7 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
             var used = TimeSpan.Zero;
             (long Busy, long Total)? machine = null;
             FfmpegLog? log = null;
+            double? waiting = null;
             while (!job.HasExited && !playback.Stopped)
             {
                 process.Refresh();
@@ -302,7 +306,17 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
                     // With more than one going, the last to start is the one that was too many. That says nothing about its channel.
                     var going = _playbacks.Values.Where(x => x is { Encoding: not null, Stopped: false }).OrderBy(x => x.Encoding).ToList();
                     var last = going.Count == 0 ? playback : going[^1];
-                    if (going.Count <= 1)
+
+                    // The other plugins each stop their own, and a film's goes on. Either way this one may be fine without it.
+                    var (others, later) = OtherReencodes(process, going.Count);
+                    if (later && last == playback && now - (waiting ??= now) < Patience.TotalSeconds)
+                    {
+                        check = new RealTimeCheck(playback.Big);
+                        await Task.Delay(Look).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (going.Count <= 1 && !others)
                     {
                         _tooHeavy[playback.Key] = DateTime.UtcNow + (playback.Big ? RememberBig : Remember);
                         WriteMemory(logger);
@@ -328,6 +342,32 @@ public sealed partial class TooHeavyFilter : IAsyncActionFilter
             playback.Encoding = null;
             playback.Watched = false;
         }
+    }
+
+    /// <summary>Whether Jellyfin runs re-encodes besides this plugin's, and whether one of them started after this one.</summary>
+    private static (bool Any, bool Later) OtherReencodes(Process own, int ours)
+    {
+        var (count, later) = (0, false);
+        foreach (var p in Process.GetProcessesByName("ffmpeg"))
+        {
+            using (p)
+            {
+                try
+                {
+                    if (VideoEncoder().Match(CpuUse.CommandLine(p.Id)) is { Success: true } m && m.Groups[1].Value != "copy")
+                    {
+                        count++;
+                        later |= p.Id != own.Id && p.StartTime > own.StartTime;
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    // It ended while we looked.
+                }
+            }
+        }
+
+        return (count > ours, later);
     }
 
     private async Task StopAsync(Playback playback, ITranscodeManager transcodes, ISessionManager sessions, ILogger logger, int going, double speed, double after)
