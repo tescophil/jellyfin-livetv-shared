@@ -456,7 +456,7 @@ public sealed class ChannelOpening
     /// <summary>Jellyfin has the channel's details, perhaps without its bit rate. It reads them once the stream's first bytes are there.</summary>
     private async Task NoteRateAsync()
     {
-        if (_details is { IsCompletedSuccessfully: true, Result: { Missing: false } known } && RateNow is { } rate)
+        if (_details.IsCompletedSuccessfully && await _details.ConfigureAwait(false) is { Missing: false } known && RateNow is { } rate)
         {
             await _owner.NoteRateAsync(known.File, rate, _label).ConfigureAwait(false);
         }
