@@ -374,8 +374,7 @@ public class StreamRemuxer
                 _logger.LogDebug(ex, "No logo for the message of {Channel}", label);
             }
 
-            // Jellyfin's cache folder; it removes what is older than 30 days.
-            var folder = Path.Join(string.IsNullOrEmpty(_paths.CachePath) ? Path.GetTempPath() : _paths.CachePath, "livetv-unavailable");
+            var folder = UnavailableMessage.Folder(_paths.CachePath);
             file = await UnavailableMessage.FileAsync(_encoder.EncoderPath, folder, picture, ct).ConfigureAwait(false);
         }
         catch (Exception ex)

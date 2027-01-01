@@ -18,15 +18,25 @@ internal static class UnavailableMessage
 
     private static readonly SemaphoreSlim Lock = new(1, 1);
 
+    /// <summary>The words for a channel that can't be played now.</summary>
+    public const string Unavailable = "Shared.unavailable.png";
+
+    /// <summary>The words for a channel the server can't re-encode fast enough (see <see cref="TooHeavyFilter"/>).</summary>
+    public const string TooHeavy = "Shared.tooheavy.png";
+
+    /// <summary>The video's length in seconds.</summary>
+    public const int Length = Seconds;
+
     /// <summary>The video's file, made when it isn't there yet.</summary>
     /// <param name="ffmpeg">Jellyfin's ffmpeg.</param>
     /// <param name="folder">Where to keep it.</param>
     /// <param name="logo">The channel's logo, or null for a message without one.</param>
     /// <param name="ct">Stops it.</param>
+    /// <param name="picture">Which words: <see cref="Unavailable"/> or <see cref="TooHeavy"/>.</param>
     /// <returns>The file, an MPEG-TS stream.</returns>
-    public static async Task<string> FileAsync(string ffmpeg, string folder, byte[]? logo, CancellationToken ct)
+    public static async Task<string> FileAsync(string ffmpeg, string folder, byte[]? logo, CancellationToken ct, string picture = Unavailable)
     {
-        var words = await WordsAsync(ct).ConfigureAwait(false);
+        var words = await WordsAsync(picture, ct).ConfigureAwait(false);
         await Lock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -50,9 +60,12 @@ internal static class UnavailableMessage
         }
     }
 
-    private static async Task<byte[]> WordsAsync(CancellationToken ct)
+    /// <summary>Where the videos are kept: in Jellyfin's cache folder, which it clears of what is older than 30 days.</summary>
+    public static string Folder(string? cachePath) => Path.Join(string.IsNullOrEmpty(cachePath) ? Path.GetTempPath() : cachePath, "livetv-unavailable");
+
+    private static async Task<byte[]> WordsAsync(string picture, CancellationToken ct)
     {
-        await using var resource = typeof(UnavailableMessage).Assembly.GetManifestResourceStream("Shared.unavailable.png")
+        await using var resource = typeof(UnavailableMessage).Assembly.GetManifestResourceStream(picture)
             ?? throw new InvalidOperationException("The message's picture is missing from the plugin");
         using var copy = new MemoryStream();
         await resource.CopyToAsync(copy, ct).ConfigureAwait(false);
