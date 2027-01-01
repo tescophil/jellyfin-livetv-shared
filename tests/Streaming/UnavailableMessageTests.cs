@@ -31,12 +31,11 @@ public sealed class UnavailableMessageTests : IDisposable
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var output = new MemoryStream();
         var opened = 0;
-        var played = 0;
         await Engine.Remuxer(FfmpegFactAttribute.Path!, web).Run(
             (_, _) =>
             {
                 opened++;
-                if (alive && ++played == 2)
+                if (alive)
                 {
                     stop.Cancel(); // asked for a new session after the channel has played
                 }
@@ -46,7 +45,8 @@ public sealed class UnavailableMessageTests : IDisposable
             },
             output, null, null, stop.Token);
 
-        Assert.True(opened >= 4);
+        Assert.Equal(5, opened);
+        Assert.Equal(2, web.Asked("http://tv/1.ts")); // to see whether it is back, and to play it
         var file = Path.GetTempFileName();
         await File.WriteAllBytesAsync(file, output.ToArray());
         try
@@ -64,7 +64,9 @@ public sealed class UnavailableMessageTests : IDisposable
         foreach (var pid in new[] { Ts.Video, Ts.Audio })
         {
             var pts = frames.Where(f => f.Pid == pid).Select(f => f.Pts).ToList();
-            Assert.All(Enumerable.Range(1, pts.Count - 1), i => Assert.InRange(pts[i] - pts[i - 1], 1, 55_000));
+            // The message has no sound to hear, and it comes in pieces of a third of a second: the last one or two can be cut off.
+            var most = pid == Ts.Video ? 55_000 : 110_000;
+            Assert.All(Enumerable.Range(1, pts.Count - 1), i => Assert.InRange(pts[i] - pts[i - 1], 1, most));
 
             // About 8 seconds of message, at most 10 ahead of the clock, and then the 6 of the channel.
             Assert.InRange((pts[^1] - pts[0]) / (double)Ts.Second, 20, 31);

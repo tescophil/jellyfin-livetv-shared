@@ -159,10 +159,15 @@ public class StreamRemuxer
     /// <param name="wordsSeen">Told once, when the channel's first subtitle arrives.</param>
     /// <param name="opening">Gets the start of the stream when Jellyfin doesn't know the channel yet: see <see cref="FirstOpen"/>.</param>
     /// <param name="logo">Returns the channel's logo, for the message. Only asked for when it is needed.</param>
+    /// <param name="follower">
+    /// Makes the follower of the channel's subtitles, for a service that doesn't have them in its HLS playlist. It gets where they go, and
+    /// what ffmpeg adds to the feeder's timestamps in seconds (null until its first picture is out). Called again for each new ffmpeg.
+    /// </param>
     /// <param name="message">Whether to show the message; without it the stream ends when the channel can't be played.</param>
     public async Task CopyToAsync(
         Func<bool, CancellationToken, Task<string>> getUrl, Stream output, string label, CancellationToken ct, ActiveStream? active = null, Action? wordsSeen = null,
-        ChannelOpening? opening = null, Func<byte[]?>? logo = null, bool message = true)
+        ChannelOpening? opening = null, Func<byte[]?>? logo = null, bool message = true,
+        Func<LiveSubtitles, Func<double?>, ISubtitleFollower>? follower = null)
     {
         using var live = new LiveSubtitles(_source.Name, wordsSeen);
         var offset = 0.0;
@@ -204,7 +209,7 @@ public class StreamRemuxer
             var sent = 0.0;
             if (url != null)
             {
-                (sent, var exitCode, var errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, live, attempt == 0 ? opening : null, ct).ConfigureAwait(false);
+                (sent, var exitCode, var errors) = await RunOnceAsync(url, offset, video, keepAlive, label, active, live, attempt == 0 ? opening : null, follower, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested)
                 {
                     break;
@@ -347,9 +352,19 @@ public class StreamRemuxer
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            Written |= buffer.Length > 0;
-            stop.Cancel();
+            Note(buffer.Length);
             return ValueTask.CompletedTask;
+        }
+
+        // A MemoryStream that is copied into another one, which this is, goes by here even when asked to be asynchronous.
+        public override void Write(byte[] buffer, int offset, int count) => Note(count);
+
+        public override void Write(ReadOnlySpan<byte> buffer) => Note(buffer.Length);
+
+        private void Note(int count)
+        {
+            Written |= count > 0;
+            stop.Cancel();
         }
     }
 
@@ -547,7 +562,8 @@ public class StreamRemuxer
 
     /// <summary>Runs one ffmpeg. Returns the seconds of media it sent, its exit code and any error lines.</summary>
     private async Task<(double Sent, int ExitCode, string Errors)> RunOnceAsync(
-        string url, double offset, VideoPlan video, KeepAliveOutput output, string label, ActiveStream? active, LiveSubtitles live, ChannelOpening? opening, CancellationToken ct)
+        string url, double offset, VideoPlan video, KeepAliveOutput output, string label, ActiveStream? active, LiveSubtitles live, ChannelOpening? opening,
+        Func<LiveSubtitles, Func<double?>, ISubtitleFollower>? follower, CancellationToken ct)
     {
         output.NewSource();
         var psi = new ProcessStartInfo
@@ -580,8 +596,8 @@ public class StreamRemuxer
         var tracker = new TsPtsTracker();
         var firstSent = double.NaN;
         var feeder = new HlsFeeder(http, _source, _logger, label, CaptureDir(label));
-        var subtitles = new SubtitleFollower(
-            http, _source, live, () => Volatile.Read(ref firstSent) is var sent && !double.IsNaN(sent) && feeder.FirstWritten is { } written ? sent - written : null, label);
+        double? Added() => Volatile.Read(ref firstSent) is var sent && !double.IsNaN(sent) && feeder.FirstWritten is { } written ? sent - written : null;
+        var subtitles = follower?.Invoke(live, Added) ?? new SubtitleFollower(http, _source, live, Added, label);
         feeder.Subtitles = subtitles;
         var follow = Task.Run(async () =>
         {

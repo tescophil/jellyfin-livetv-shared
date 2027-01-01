@@ -7,7 +7,7 @@ namespace Jellyfin.Plugin.Shared.Streaming;
 /// Follows a channel's WebVTT track next to its picture and puts each subtitle on the clock of the stream the plugin
 /// sends. It runs beside <see cref="HlsFeeder"/> and only when someone wants subtitles, so it never holds up the picture.
 /// </summary>
-public sealed class SubtitleFollower
+public sealed class SubtitleFollower : ISubtitleFollower
 {
     /// <summary>How far outside its piece a subtitle may lie and still be believed.</summary>
     private const double Slack = 2;
