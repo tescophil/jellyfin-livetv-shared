@@ -599,7 +599,7 @@ public class StreamRemuxer
         });
         var feed = Task.Run(async () =>
         {
-            var stdin = proc.StandardInput.BaseStream;
+            Stream stdin = active == null ? proc.StandardInput.BaseStream : new ScannedStream(proc.StandardInput.BaseStream, active.Scan);
             try
             {
                 await feeder.RunAsync(url, stdin, feedCts.Token).ConfigureAwait(false);

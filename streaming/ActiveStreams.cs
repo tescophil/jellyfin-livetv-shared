@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
+using Jellyfin.Plugin.Shared.Picture;
 
 namespace Jellyfin.Plugin.Shared.Streaming;
 
@@ -42,6 +43,12 @@ public sealed class ActiveStream : IDisposable
     /// use. The guard stops the stream once this is older than the plugin allows.
     /// </summary>
     public DateTime? IdleSince { get; set; }
+
+    /// <summary>Reads the picture size from what the service sends.</summary>
+    internal PictureScan Scan { get; } = new();
+
+    /// <summary>The picture the service sends now, before anything is done to it; null until it is known.</summary>
+    public StreamPicture? Picture => Scan.Last;
 
     /// <summary>Called by the remuxer when it starts (or stops, with null) an ffmpeg for this stream.</summary>
     public void SetFfmpeg(Process? ffmpeg)
